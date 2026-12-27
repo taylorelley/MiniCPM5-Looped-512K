@@ -1,8 +1,17 @@
 # LoopV3 Plan: Dory2.0-Style Per-Request Dynamic Loops for `MiniCPM5-15B-A2.5B`
 
-**Status:** Phase 1 reference + tests done (CPU, tiny model); Phase 0.3 audit done (CPU). See §6 progress log. **Branch:** `claude/happy-fermat-6sn0nx`.
+**Objectives:** A (primary) = beat stock at fixed token budgets on edge; C (stretch) = beat BF16 stock broadly. **Status:** Phase 1 reference + tests done (CPU, tiny model); Phase 0.3 audit done (CPU). See §6 progress log. **Branch:** `claude/happy-fermat-6sn0nx`.
 
 **Goal:** One `.loopbin` v3 sidecar that lets each request pick a loop count `k ∈ {1,2,3,4}` over a looped middle block of the **unmodified** MiniCPM5 base weights. It ports Dory2.0's input injection, adaptive-delta state update, `(i, k)` loop conditioning and depth distillation. It does **not** port Gated DeltaProduct layers: MiniCPM5 keeps its own attention + MoE layers.
+
+## Objectives
+
+| | Objective | Measured as | Target |
+|---|---|---|---|
+| **A (primary)** | Beat stock MiniCPM5 **at a fixed token budget** on edge hardware | Dev-gate average at the `700` and `4K` caps, Q4_K_M + sidecar at the best `k`, against (i) stock Q4_K_M and (ii) **stock BF16 at the same cap** (`think_budget` ramp applied to both) | ≥ +10 pts over stock Q4 at `700`; beat stock Q4 at `4K` (v2 currently loses there on AIME 2026 and MATH-500); match or beat **BF16 stock at the same cap** at both caps |
+| **C (stretch)** | Beat stock **BF16** MiniCPM5 broadly, at a large budget | Dev gates at a `16K` cap, plus the Blind Vault at release, against stock BF16 | ≥ +3 pts in at least two domains (code, science), with no domain worse than −1 pt |
+
+A is the target this architecture fits: loops add compute without adding output tokens, and stock MiniCPM5 is tuned for long, unconstrained thinking. C competes with OpenBMB's own post-training (large-scale RL plus distillation from 22 specialist teachers). It needs stronger teachers, trainable base weights and far more compute, so it runs as a separate track (§2, Phase 9) that reuses A's infrastructure and doesn't block it.
 
 **What a successful k=1 must look like:** at step 0, every `k` is bit-identical to stock MiniCPM5. After training, `k=1` must be at least as good as stock, and quality must not go down as `k` goes up, on both the `700` and `4K` token caps.
 
@@ -55,6 +64,34 @@ Dory2.0 learned looping during pretraining (3.5T tokens at k=1, then 3.5T tokens
 - At the 4K cap it **loses** to stock on AIME 2026 (36.7 vs 56.7) and MATH-500 (82.0 vs 83.0).
 
 LoopV3 therefore has an explicit kill gate (**G2**): `k=2` must beat `k=1` at the 4K cap, otherwise we stop and change course.
+
+### D6: Teachers
+All on-policy distillation uses **full-vocabulary reverse KL on student rollouts**, which needs the teacher to share MiniCPM5's 130K tokenizer. No larger model with that tokenizer is public, and OpenBMB's specialist teachers aren't released.
+
+| Teacher | Role | Track |
+|---|---|---|
+| **Stock MiniCPM5 BF16, under the same `think_budget` ramp as the student** | Primary teacher. Gives an exact, same-tokenizer target: "match BF16 at the cap". The frozen BF16 base is already in memory for training, so it costs one extra forward pass and no extra weights. | A |
+| **Looped model at `k+1`** (ladder 1←2←3←4) | The only teacher that can push past stock, and only if looping works | A, C |
+| **Verifiable rewards** (RL, Phase 6) | Exceeds BF16-at-cap by rewarding correct answers *within* the budget | A, C |
+| **Stronger open models, per domain** (README table: Qwen3.8-27B leads on LiveCodeBench v6 90.3 vs 82.1 and GPQA 89.2 vs 84.4; figures not re-verified) | Verified, length-capped solutions, used only on prompts where BF16 MiniCPM5 fails at every `k`. Cross-tokenizer OPD (GOLD in TRL, or newer variants) only if that falls short. | C |
+
+A teacher is used for a domain only if it passes the **teacher-strength check** (Phase 0.4). Long frontier traces aren't used in track A: earlier work in this repo found R1-style traces make timeouts worse at the token caps.
+
+### D7: Trainable parameters
+- **Track A:** the v3 adapter **plus LoRA on the attention and MoE weights of the recurrent layers from the start** of Phase 2, no longer only as the G2 fallback. Literature basis: a prior adapter-only retrofit got worse with more loops (Bae et al., as cited in arXiv 2511.07384), and LoRA-retrofitted loops gave modest gains (arXiv 2608.18171). It still ships inside the `.loopbin` sidecar, so the base GGUF stays untouched.
+- **Track C:** LoRA on all 28 layers, or full fine-tuning. This gives up the untouched-base property: ship as a merged GGUF, or as a large delta sidecar. Full fine-tuning of a 15B MoE needs about 4× 80 GB GPUs (BF16 weights, gradients and Adam states).
+
+### D8: Training data (prompts; responses come from the student on-policy)
+| Domain | Source | License | Notes |
+|---|---|---|---|
+| Math, code, STEM knowledge, long-context | `openbmb/UltraData-RL-2609` (≈86K prompts with verifiable answers) | Apache-2.0 + upstream | Built for MiniCPM5-2B; the card forbids reposting it unchanged; its math draws on DAPO/DeepScaleR/DeepMath, so decontaminate against the Blind Vault |
+| Tool use and agent format | `openbmb/UltraData-SFT-Agent-2609` (≈500K) | Apache-2.0 | Part of the 15B's own post-training; used as a format anchor (KL target), not to teach new skills |
+| Abstention | `nvidia/Nemotron-RL-QA-Abstention-v1` | CC-BY-4.0 | Map `\boxed{[IDK]}` to the abstention format the eval suite expects |
+| Multi-step reasoning | `nvidia/Nemotron-RL-ReasoningGym-v1` | CC-BY-4.0 | Procedural, compositional tasks, where depth should help; inspect before use |
+| Existing curated mix | `docs/HF_RL_DATASETS_SPEC.md` | per row | Reuse as is |
+| Hard math (track C) | `nvidia/Nemotron-SFT-Math-v4` problems | CC-BY-4.0 / CC-BY-SA-4.0 | Use the problems; length-cap any reference traces |
+
+Every source passes the decontamination rules in `docs/HF_RL_DATASETS_SPEC.md` §5, extended to the Blind Vault.
 
 ### D4: Assumptions to confirm
 - **Training hardware:** unknown. The plan assumes **≥ 48 GB total GPU memory** (for example 2× 24–32 GB) for BF16 frozen weights (28 GiB) plus adapters, with gradient checkpointing for k=4 unrolls. With less memory, use a 4-bit frozen base for the forward pass (QLoRA-style) and expect a small train/serve gap.
@@ -137,7 +174,9 @@ Each phase ends in a gate. **Dev gates** use the existing suites:
   - training-free 2× repeat sensitivity: perplexity and dev accuracy with a plain re-run plus β=0.5 damping
 
   Pick the range that is most "iterative" (small, similar updates and high CKA) and robust to repeating, then weigh it against decode cost (6 layers: +21%/loop; 10 layers: +36%/loop).
+- **0.1b BF16 reference** (needs a GPU): stock BF16 on every dev gate at the `700`, `4K` and `16K` caps, with the same `think_budget` ramp. This is the yardstick for objectives A(ii) and C.
 - **0.3 KV semantics audit.** Same prompts, greedy, current v2 adapter, with `-ub ∈ {1, 32, 512}` and early exit on/off. Record the max logit difference and the change in dev score. This confirms or refutes D2.
+- **0.4 Teacher-strength check** (track C, and any non-MiniCPM teacher): on the dev prompts of each domain, compare the candidate's pass rate with stock BF16 at the same cap. Adopt a teacher for a domain only if it wins by more than the bootstrap CI.
 - **Gate G0:** baselines are reproduced to within ±1 item of the README, the loop range is chosen, and the size of the `-ub` dependence is known.
 
 ### Phase 1: PyTorch reference and `.loopbin` v3 format
@@ -156,7 +195,9 @@ Each phase ends in a gate. **Dev gates** use the existing suites:
 - **Gate G1:** U1–U4 pass, and a k=4 forward+backward step fits in memory at 8K sequence length.
 
 ### Phase 2: Stage 1, training with randomized `k` (adapters only)
-- **Objective:** on-policy self-distillation, reusing the `train_loop_v2_opsd.py` pipeline, plus a CE anchor on verified-correct traces. Prefer this to off-policy SFT on external agent trajectories, which can pull a frozen-base model off-distribution.
+- **Trainable:** the v3 adapter plus LoRA (r = 32) on the attention and MoE weights of the recurrent layers (D7).
+- **Objective:** on-policy distillation, reusing the `train_loop_v2_opsd.py` pipeline. Student rollouts run under the token cap; the teacher is **stock BF16 under the same cap** (D6), plus a CE anchor on verified-correct traces. Prompts come from the D8 mix. Prefer this to off-policy SFT on external agent trajectories, which can pull a frozen-base model off-distribution.
+- **Control run (required):** the same data, objective and LoRA, **without loops** (k = 1 only, no v3 adapter). Gains are credited to looping only where the looped model beats this control.
 - **Loop schedule:** following Dory, `k ~ U{1,2,3,4}` per microbatch, with **10% of microbatches pinned to `k=1`**. Add a KL-to-stock regulariser at `k=1` to protect the base behaviour.
 - **Monitoring:**
   - expert load entropy per loop (alert if any loop collapses below 0.8× the stock entropy)
@@ -168,8 +209,9 @@ Each phase ends in a gate. **Dev gates** use the existing suites:
 - **Gate G2 (kill gate):**
   - at the 4K cap, `k=2` beats `k=1` on the dev average by a margin outside the bootstrap CI, **and**
   - `k=1` is no worse than stock by more than 1 pt, **and**
+  - the best `k` beats the no-loop control run (above) by more than the CI, **and**
   - quality doesn't go down as `k` rises (k=3,4 ≥ k=2 − noise).
-- **If G2 fails:** try, in order, (i) the wider loop range from 0.2, (ii) LoRA on the attention and shared-expert weights of the recurrent layers, (iii) a smaller `K = 2` or `3`. If all of them fail, stop LoopV3 and write up the negative result.
+- **If G2 fails:** try, in order, (i) the wider loop range from 0.2, (ii) higher LoRA rank (64) and LoRA on the layers after the loop, (iii) a smaller `K = 2` or `3`. If all of them fail, stop LoopV3 and write up the negative result.
 
 ### Phase 3: KV-mode decision experiment (closes D1)
 - Using the G2 checkpoint, evaluate k=2,3,4 in the reference with **`per_loop`**, **`last_loop_serving`** (Phase 1.4) and **`first_loop`** on the dev gates at both caps. Use the same seeds and the same `-ub` as the engine.
@@ -212,8 +254,9 @@ Each phase ends in a gate. **Dev gates** use the existing suites:
 
 ### Phase 6: Stage 3, GRPO with `k` assigned per prompt
 - Assign `k` per prompt in a **4:1:1:1** ratio across k=1..4, with the existing difficulty-aware curriculum (`train_loop_v2_rlvr.py`). Rewards come from the existing verifiers (`benchmarks/v4_verifiers.py`) plus a penalty for repetition and cycles.
+- **Budget-aware reward (objective A):** sample the cap per rollout from {`700`, `2K`, `4K`}, tell the model its budget, and count an answer correct only if it closes `</think>` and answers inside the cap. This is the stage meant to push the student *past* BF16-at-cap.
 - Generate rollouts with the llama.cpp engine (`last_loop`, fast). Compute training logprobs in the reference (`per_loop`, or chunked `last_loop` if Phase 1.6 helped). Correct the mismatch with **truncated importance sampling**, and log the mismatch KL as a health metric.
-- **Gate G6:** dual-budget wins over the Phase-5 checkpoint at each `k`, with no rise in cycle rate.
+- **Gate G6:** dual-budget wins over the Phase-5 checkpoint at each `k`, with no rise in cycle rate. **Objective A check:** the targets in the Objectives table are met on the dev gates.
 
 ### Phase 7 (conditional on G3): `per_loop` KV and self-speculative `loop_draft`
 - Allocate virtual attention layers `n_layer + n_rec·(K_max − 1)` in the standard KV cache and in the `--kvq` store. Map `(il, i) → virtual il`.
@@ -230,6 +273,15 @@ Each phase ends in a gate. **Dev gates** use the existing suites:
   - updated patches
   - a k-vs-quality-vs-speed table
   - an `Apache-2.0` lineage statement
+
+### Phase 9 (stretch, objective C): broad gains over BF16 stock
+Starts after G2 has shown that looping helps; it reuses the reference module, data pipeline and evals.
+- **9.1 Teachers:** adopt per-domain teachers that passed Phase 0.4. First, generate verified, length-capped solutions only for prompts where BF16 MiniCPM5 fails at every `k`. Second, if that falls short, try cross-tokenizer on-policy distillation (GOLD in TRL first).
+- **9.2 Trainable weights:** LoRA on all 28 layers (r = 64–128), then full fine-tuning if LoRA saturates (D7).
+- **9.3 Recipe:** a curriculum that raises average `k` over training (arXiv 2511.07384), the k = 1 frozen-original KL kept (arXiv 2610.33517), then RL with the domain verifiers at a `16K` cap.
+- **9.4 Scale:** plan in billions of tokens, not thousands of steps. The retrofit paper used about 50B tokens even for 1B models.
+- **Gate G9:** objective C targets on the dev gates at a `16K` cap, then one sealed Blind Vault run at release.
+- **Ship:** a merged GGUF (or delta sidecar) for C, released separately from the edge sidecar for A.
 
 ---
 
@@ -253,18 +305,25 @@ Each phase ends in a gate. **Dev gates** use the existing suites:
 | D1 | 2026-12-27 | `last_loop` default; `per_loop` only if G3 gap > 1.5 pts or self-speculative decoding is prioritised | Dory2.0 reports ≈ −1.4 pts for `last_loop` at k=4; `per_loop` costs 1.64× KV at k=4 plus a large `--kvq` rework |
 | D1a | 2026-12-27 | Add `first_loop` as a third KV candidate in Phase 3 | Reference shows it is identity at init, chunk-invariant and 1× KV (tests U1/U5/U7) |
 | D5 | 2026-12-27 | Router bias at logit level (pre-sigmoid), not on `e_score_correction_bias` | The selection-only bias has zero gradient |
+| D6–D8 | 2026-12-27 | Objective A primary, C stretch; BF16 stock under the same cap as the primary teacher; LoRA on the recurrent layers from Phase 2; D8 data mix; mandatory no-loop control run | User's choice of objectives; cross-tokenizer limits on outside teachers; retrofit literature (arXiv 2511.07384, 2608.18171, 2610.33517) |
 | G3 | — | *pending* | — |
 
 ## 5. Open questions
-1. Training hardware (affects D4 and how the base model is quantised during training).
+1. Training hardware (affects D4 and how the base model is quantised during training). Track C needs about 4× 80 GB GPUs for full fine-tuning.
 2. Whether `K_max = 4` is worth it versus `K_max = 3`. A smaller `K` halves the unroll memory.
 3. Whether `reasoning_effort` should map to `k`, to the think budget, or to both.
 4. Whether hard early exit should come back in Phase 6+ as a learned per-token exit (Dory's exit gate already allows this in principle).
+
+5. Which domains to target first in track C. The README table only shows clear teacher advantages in code and science.
 
 ## References
 - NVIDIA, *Dory2.0 4B: A Looped Language Model That Teaches Itself*: https://research.nvidia.com/labs/nemotron/dory2.0/
 - `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF` model card (KV modes, loop overrides)
 - *Dory1.0-4B: A Looped Normalized-GPT*, arXiv:2611.03998
+- McLeish et al., *Teaching Pretrained Language Models to Think Deeper with Retrofitted Recurrence*, arXiv:2511.07384
+- Shen et al., *One Model, Two Paths: Balancing Single-Pass and Looped Performance*, arXiv:2610.33517
+- Popescu et al., *Looped Language Models Improve Compositional Tool Calling*, arXiv:2608.18171
+- GOLD (General On-Policy Logit Distillation, cross-tokenizer), implemented in TRL
 - This repo: `engines/patches/minicpm5-loop.h`, `engines/patches/minicpm5-moe.cpp`, `looped/adapter_format.py`, `looped/train_loop_v2_opsd.py`, `docs/PHASE11_TRAINING_RECIPE.md`
 
 ## 6. Progress log
