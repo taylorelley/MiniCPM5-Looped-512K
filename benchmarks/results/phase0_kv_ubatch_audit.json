@@ -1,0 +1,25 @@
+{
+  "experiment": "LoopV3 Phase 0.3 - KV semantics / ubatch-size audit",
+  "date": "2026-12-27",
+  "script": "benchmarks/kv_ubatch_audit.sh",
+  "engine": "tc-mb/llama.cpp-omni@7bee4334 + engines/patches (minicpm5-jetson-full.patch + copied sources), CPU build (4 threads, AVX2), default KV path (no --kvq), F16 KV",
+  "model": "MiniCPM5-15B-A2.5B-Q4_K_M.gguf (stock, no .f16ovl)",
+  "adapter": "minicpm5_loop_a2_c1_s0240.loopbin (Apache-2.0, T=2, L12..L17)",
+  "text": "docs/HF_RL_DATASETS_SPEC.md + benchmarks/EXPERIMENT_LOG.md, -c 512 --chunks 2 (512 scored tokens)",
+  "reference": "same model/adapter at -ub 512 (whole chunk in one ubatch)",
+  "env": "hard early-exit off, think budget off",
+  "ppl_ub512": {"stock": 9.5202, "looped": 9.5571},
+  "kld_vs_ub512": {
+    "stock":  {"ub32": {"mean_kld": 0.020269, "pm": 0.001115, "p99_kld": 0.118175, "same_top1_pct": 92.353},
+               "ub1":  {"mean_kld": 0.023703, "pm": 0.001675, "p99_kld": 0.184489, "same_top1_pct": 91.373}},
+    "looped": {"ub32": {"mean_kld": 0.029423, "pm": 0.001899, "p99_kld": 0.185694, "same_top1_pct": 92.157},
+               "ub8":  {"mean_kld": 0.026423, "pm": 0.001529, "p99_kld": 0.165206, "same_top1_pct": 92.941},
+               "ub1":  {"mean_kld": 0.028018, "pm": 0.002371, "p99_kld": 0.184909, "same_top1_pct": 91.569}}
+  },
+  "findings": [
+    "Q4_K_M CPU kernels alone make outputs depend on ubatch size: stock KLD 0.020-0.024 vs ub512, only ~91-92% same top-1 token. Pin -b/-ub in every eval.",
+    "The looped runtime adds a small extra ubatch dependence on top of that floor (+0.004 to +0.009 mean KLD, top-1 agreement unchanged within noise), consistent with the prefill/decode KV mismatch (D2) but small for s0240, whose pass-2 perturbation is modest.",
+    "Expect the effect to grow for LoopV3 adapters with larger loop>=2 updates; the PyTorch reference (looped/loopv3_module.py, test_u6b) reproduces it exactly without kernel noise."
+  ],
+  "caveats": ["CPU only; CUDA/Metal kernels have different noise", "--kvq path not covered", "512 scored tokens, one corpus"]
+}
