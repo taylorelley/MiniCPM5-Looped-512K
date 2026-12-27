@@ -1,6 +1,6 @@
 # LoopV3 Plan: Dory2.0-Style Per-Request Dynamic Loops for `MiniCPM5-15B-A2.5B`
 
-**Status:** Draft plan, nothing implemented yet. **Branch:** `claude/happy-fermat-6sn0nx`.
+**Status:** Phase 1 reference + tests done (CPU, tiny model); Phase 0.3 audit done (CPU). See §6 progress log. **Branch:** `claude/happy-fermat-6sn0nx`.
 
 **Goal:** One `.loopbin` v3 sidecar that lets each request pick a loop count `k ∈ {1,2,3,4}` over a looped middle block of the **unmodified** MiniCPM5 base weights. It ports Dory2.0's input injection, adaptive-delta state update, `(i, k)` loop conditioning and depth distillation. It does **not** port Gated DeltaProduct layers: MiniCPM5 keeps its own attention + MoE layers.
 
@@ -27,6 +27,14 @@
 
 Even then, `per_loop` would be an option for hosts with 16 GB or more. `last_loop` stays the edge default.
 
+**Third candidate, `first_loop` (added after Phase 1):** loops ≥ 2 compute only queries and attend to the **loop-1** K/V of every token (current chunk included); only loop-1 K/V are ever written. Properties, all verified in the reference (`looped/loopv3_module.py`, tests U1/U5/U7):
+- 1× KV at any `k`, and loops ≥ 2 skip their K/V projections, so they are slightly cheaper than in `last_loop`;
+- **identical to stock at init for every `k`**, which `last_loop` is not (see D2);
+- **chunk-invariant** (prefill and decode agree for any `-ub`), so it trains exactly in parallel with no train/serve gap;
+- the committed cache equals the k=1 cache, so a k=1 `loop_draft` drafter shares it, which gives self-speculative decoding without `per_loop`.
+
+The cost: later loops can't refresh keys and values, so later loops may be less expressive. Phase 3 measures all three modes. If `first_loop` is within 1.5 pts of `per_loop`, it replaces `last_loop` as the default.
+
 **Caveat:** Dory2.0's 1.4-point gap is from a model pretrained with looping for 3.5T tokens. Our model is frozen-base plus adapters, so loop-2+ states may drift further from loop 1. The gap could be larger or smaller, so it must be measured, not assumed.
 
 ### D2: Facts that apply to both KV modes
@@ -37,6 +45,9 @@ Even then, `per_loop` would be an option for hosts with 16 GB or more. `last_loo
   - Tokens from earlier ubatches, and all of decode, see overwritten final-loop K/V, which is `last_loop` behaviour.
   - Tokens where hard early-exit skipped Pass 2 leave loop-1 K/V behind.
   - Result: outputs can depend on `-ub` and on prompt length.
+
+- **`last_loop` is not identity at init.** Loops ≥ 2 leave the state unchanged (β̂ = 0) but still overwrite the cached K/V, so chunked `last_loop` differs from stock at step 0 for k ≥ 2 (tiny model: max logit diff 0.16; test U1b). In a single parallel chunk it is exact, which is why training in `per_loop` hides this.
+- **Phase 0.3 result (CPU, Q4_K_M, `s0240`):** the looped runtime adds only **+0.004–0.009 mean KLD** of `-ub` dependence on top of a large **kernel noise floor** (stock alone: 0.020–0.024 KLD vs. `-ub 512`, only 91–92% same top-1 token). The effect is real but small for `s0240`, whose pass-2 update is modest (`gs ≈ 0.21`). It should grow with LoopV3's larger loop ≥ 2 updates. Separately, **every eval must pin `-b`/`-ub`**, because even stock greedy outputs depend on them. See `benchmarks/results/phase0_kv_ubatch_audit.json`.
 
 ### D3: Retrofit, not pretraining
 Dory2.0 learned looping during pretraining (3.5T tokens at k=1, then 3.5T tokens with mixed k), plus SFT and RL with mixed k. We train adapters only, so gains will be **smaller**. Current evidence from this repo is mixed:
@@ -77,11 +88,11 @@ For each conditioned layer `ℓ`, the conditioning vector `c` produces:
 - **FiLM on the pre-attention and pre-FFN norm outputs:** `n ← n ⊙ (1 + γ_ℓ(c)) + δ_ℓ(c)`
 - **Gated low-rank correction on the layer output:** `+ σ(g_ℓ(c)) ⊙ B_ℓ A_ℓ n`, with rank `r ∈ {16, 32, 64}`, swept in Phase 2
 - **Output scale before the residual add:** `(1 + ζ_ℓ(c))`
-- **Router bias:** `router_bias_ℓ(c) ∈ R^160`, which replaces v2's per-pass `router.bias_delta`
+- **Router bias:** `router_bias_ℓ(c) ∈ R^160`, which replaces v2's per-pass `router.bias_delta`. It is added to the router **logits before the sigmoid**. v2 adds its delta to `e_score_correction_bias`, which only changes which experts are picked and never their weights, so it has **zero gradient** under backprop; that is why v2 tuned it with SPSA and RLVR. The logit-level bias changes the expert weights too, so it gets a gradient. The engine needs a matching hook in `build_moe_ffn` (Phase 4).
 
 The weights are shared across loops; only `c` changes from loop to loop.
 
-### Identity initialisation (exact, for every `k`)
+### Identity initialisation (exact, for every `k`, in `per_loop` and `first_loop`)
 All of the following are zero-initialised:
 - `γ, δ, ζ`
 - `B_ℓ`
@@ -161,7 +172,7 @@ Each phase ends in a gate. **Dev gates** use the existing suites:
 - **If G2 fails:** try, in order, (i) the wider loop range from 0.2, (ii) LoRA on the attention and shared-expert weights of the recurrent layers, (iii) a smaller `K = 2` or `3`. If all of them fail, stop LoopV3 and write up the negative result.
 
 ### Phase 3: KV-mode decision experiment (closes D1)
-- Using the G2 checkpoint, evaluate k=2,3,4 in the reference with **`per_loop`** and with **`last_loop_serving`** (Phase 1.4) on the dev gates at both caps. Use the same seeds and the same `-ub` as the engine.
+- Using the G2 checkpoint, evaluate k=2,3,4 in the reference with **`per_loop`**, **`last_loop_serving`** (Phase 1.4) and **`first_loop`** on the dev gates at both caps. Use the same seeds and the same `-ub` as the engine.
 - Also measure how much **chunked-`last_loop` fine-tuning** (Phase 1.6, a short run) closes the gap.
 - **Gate G3, decision:**
   - **Gap ≤ 1.5 pts at every k:** stay with `last_loop`, skip Phase 7, and train later stages with 1.6 if it helped.
@@ -240,6 +251,8 @@ Each phase ends in a gate. **Dev gates** use the existing suites:
 | ID | Date | Decision | Evidence |
 |---|---|---|---|
 | D1 | 2026-12-27 | `last_loop` default; `per_loop` only if G3 gap > 1.5 pts or self-speculative decoding is prioritised | Dory2.0 reports ≈ −1.4 pts for `last_loop` at k=4; `per_loop` costs 1.64× KV at k=4 plus a large `--kvq` rework |
+| D1a | 2026-12-27 | Add `first_loop` as a third KV candidate in Phase 3 | Reference shows it is identity at init, chunk-invariant and 1× KV (tests U1/U5/U7) |
+| D5 | 2026-12-27 | Router bias at logit level (pre-sigmoid), not on `e_score_correction_bias` | The selection-only bias has zero gradient |
 | G3 | — | *pending* | — |
 
 ## 5. Open questions
@@ -253,3 +266,12 @@ Each phase ends in a gate. **Dev gates** use the existing suites:
 - `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF` model card (KV modes, loop overrides)
 - *Dory1.0-4B: A Looped Normalized-GPT*, arXiv:2611.03998
 - This repo: `engines/patches/minicpm5-loop.h`, `engines/patches/minicpm5-moe.cpp`, `looped/adapter_format.py`, `looped/train_loop_v2_opsd.py`, `docs/PHASE11_TRAINING_RECIPE.md`
+
+## 6. Progress log
+
+| Date | Item | Result |
+|---|---|---|
+| 2026-12-27 | Phase 1.1/1.3/1.4/1.5 | `looped/loopv3_module.py`, `looped/loopv3_format.py`, `looped/tests/test_loopv3.py` (23 tests pass on CPU with a tiny random MiniCPM5-MoE from `transformers` 5.27). Covers stock-path parity with HF (U0), exact identity at init for every k (`per_loop`, `first_loop`), the `last_loop` non-identity (U1b), gradients reach every adapter tensor (U2) and can start from zero-init (U2b), v3 round-trip plus v1/v2 cross-rejection (U3), mixed-k batches (U4), chunk invariance (U5), and incremental decode (U7). |
+| 2026-12-27 | Phase 1.2 | Not needed as custom code: `transformers` 5.x ships grouped-GEMM experts (`grouped_mm_experts_forward`); select it through the config's experts implementation when running the real model. |
+| 2026-12-27 | Phase 0.3 | Done on CPU; see D2 and `benchmarks/results/phase0_kv_ubatch_audit.json`. Build notes: the pinned fork needs `liburing-dev`; `llama-server` fails to link on CPU (`llama_ui_find_asset` undefined, web-UI assets); `llama-perplexity` and `llama-cli` build fine. |
+| 2026-12-27 | Size estimate | Full-size v3 (r=32, 6 recurrent + 10 output layers) has 8.29M params: ≈15.8 MiB in FP16. |
