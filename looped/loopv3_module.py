@@ -149,6 +149,35 @@ class LayerCond(nn.Module):
         return d
 
 
+class LowRank(nn.Module):
+    """ΔW x = B(A x), A random, B zero (identity at init)."""
+
+    def __init__(self, d_in: int, d_out: int, r: int):
+        super().__init__()
+        self.A = nn.Linear(d_in, r, bias=False)
+        nn.init.normal_(self.A.weight, std=1.0 / math.sqrt(d_in))
+        self.B = _zeros_(nn.Linear(r, d_out, bias=False))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.B(self.A(x.to(self.A.weight.dtype))).to(x.dtype)
+
+
+class BaseLoRA(nn.Module):
+    """LoRA on one frozen base layer: attention projections + shared-expert (or dense) MLP."""
+
+    def __init__(self, base_layer: nn.Module, r: int):
+        super().__init__()
+        at = base_layer.self_attn
+        t = {}
+        for name, lin in (("q_gate", at.q_gate_proj), ("k", at.k_proj), ("v", at.v_proj), ("o", at.o_proj)):
+            t[name] = LowRank(lin.in_features, lin.out_features, r)
+        mlp = base_layer.mlp
+        dense = mlp.shared_experts if hasattr(mlp, "gate") else mlp
+        for name, lin in (("mlp_gate", dense.gate_proj), ("mlp_up", dense.up_proj), ("mlp_down", dense.down_proj)):
+            t[name] = LowRank(lin.in_features, lin.out_features, r)
+        self.t = nn.ModuleDict(t)
+
+
 class EntryUpdate(nn.Module):
     """Input re-injection weight α(c), token/channel gate G(s̃), loop exit gate e(c)."""
 
@@ -214,7 +243,49 @@ class LoopV3Model(nn.Module):
             for li in range(cfg.loop_end, cfg.model_layers):
                 layer[str(li)] = LayerCond(cfg, lora=cfg.output_block_lora, router=False)
         self.layer = nn.ModuleDict(layer)
+        bl = {}
+        if cfg.base_lora_rank > 0:
+            lis = range(cfg.loop_start, cfg.loop_end) if cfg.base_lora_layers == "recurrent" else range(cfg.model_layers)
+            for li in lis:
+                bl[str(li)] = BaseLoRA(base.model.layers[li], cfg.base_lora_rank)
+        self.base_lora = nn.ModuleDict(bl)
         self.gradient_checkpointing = False
+        self._lora_on = True
+        self.place()
+
+    # ---------------------------------------------------------------- device placement
+    def _dev(self, li: int) -> torch.device:
+        return self.base.model.layers[li].input_layernorm.weight.device
+
+    def place(self) -> "LoopV3Model":
+        """Put each adapter part on the device of the base layer it modifies (multi-GPU layer split).
+        Call again after moving the base model."""
+        for name, mod in self.layer.items():
+            mod.to(self._dev(int(name)))
+        for name, mod in self.base_lora.items():
+            mod.to(self._dev(int(name)))
+        self.cond.to(self._dev(self.cfg.loop_start))
+        self.entry.to(self._dev(self.cfg.loop_start))
+        return self
+
+    def loop_parameters(self):
+        """v3 loop adapter only (conditioning, entry/update, per-layer heads)."""
+        return [p for n, p in self.named_parameters() if n.startswith(("cond.", "entry.", "layer."))]
+
+    def base_lora_parameters(self):
+        return [p for n, p in self.named_parameters() if n.startswith("base_lora.")]
+
+    def _bl(self, li: int, name: str, x: torch.Tensor):
+        """LoRA delta for base projection `name` of layer li, or None."""
+        if not self._lora_on:
+            return None
+        mod = self.base_lora[str(li)] if str(li) in self.base_lora else None
+        return mod.t[name](x) if mod is not None else None
+
+    def _proj(self, li: int, name: str, lin: nn.Linear, x: torch.Tensor) -> torch.Tensor:
+        y = lin(x)
+        d = self._bl(li, name, x)
+        return y if d is None else y + d
 
     # ---------------------------------------------------------------- adapter (de)serialisation
     def adapter_state(self) -> Dict[str, torch.Tensor]:
@@ -242,12 +313,12 @@ class LoopV3Model(nn.Module):
         attn = self.base.model.layers[li].self_attn
         B, T, _ = x.shape
         d = attn.head_dim
-        q, g = attn.q_gate_proj(x).view(B, T, -1, 2 * d).chunk(2, dim=-1)
+        q, g = self._proj(li, "q_gate", attn.q_gate_proj, x).view(B, T, -1, 2 * d).chunk(2, dim=-1)
         q = q.transpose(1, 2)
         g = g.reshape(B, T, -1)
         if cur_kv is None:
-            k = attn.k_proj(x).view(B, T, -1, d).transpose(1, 2)
-            v = attn.v_proj(x).view(B, T, -1, d).transpose(1, 2)
+            k = self._proj(li, "k", attn.k_proj, x).view(B, T, -1, d).transpose(1, 2)
+            v = self._proj(li, "v", attn.v_proj, x).view(B, T, -1, d).transpose(1, 2)
             q, k = apply_rotary_pos_emb(q, k, cos, sin)
         else:
             k, v = cur_kv
@@ -265,12 +336,12 @@ class LoopV3Model(nn.Module):
         Vr = V.repeat_interleave(n_rep, dim=1) if n_rep > 1 else V
         o = F.scaled_dot_product_attention(q, Kr, Vr, attn_mask=mask, scale=attn.scaling)
         o = o.transpose(1, 2).reshape(B, T, -1) * torch.sigmoid(g)
-        return attn.o_proj(o), k, v
+        return self._proj(li, "o", attn.o_proj, o), k, v
 
     def _moe(self, li: int, x: torch.Tensor, logit_bias: Optional[torch.Tensor], stats_out: Optional[list]):
         mlp = self.base.model.layers[li].mlp
         if not hasattr(mlp, "gate"):
-            return mlp(x)
+            return self._dense(li, mlp, x)
         gate = mlp.gate
         B, T, H = x.shape
         h = x.reshape(-1, H)
@@ -298,11 +369,24 @@ class LoopV3Model(nn.Module):
                 ent = -(p[p > 0] * p[p > 0].log()).sum() / math.log(E)
                 stats_out.append(float(ent))
         out = mlp.experts(h, idx, w).view(B, T, H)
-        return out + mlp.shared_experts(x)
+        return out + self._dense(li, mlp.shared_experts, x)
+
+    def _dense(self, li: int, mlp: nn.Module, x: torch.Tensor) -> torch.Tensor:
+        """SwiGLU MLP (shared expert or dense layer) with optional base LoRA."""
+        if str(li) not in self.base_lora or not self._lora_on:
+            return mlp(x)
+        g = self._proj(li, "mlp_gate", mlp.gate_proj, x)
+        u = self._proj(li, "mlp_up", mlp.up_proj, x)
+        return self._proj(li, "mlp_down", mlp.down_proj, mlp.act_fn(g) * u)
 
     def _layer(self, li, x, cos, sin, prefix, pos0, hd: Optional[Dict[str, torch.Tensor]], lc: Optional[LayerCond],
                stats_out: Optional[list], cur_kv=None):
         L = self.base.model.layers[li]
+        dev = L.input_layernorm.weight.device
+        if x.device != dev:
+            x, cos, sin = x.to(dev), cos.to(dev), sin.to(dev)
+        if hd is not None and next(iter(hd.values())).device != dev:
+            hd = {kk: vv.to(dev) for kk, vv in hd.items()}
         n = L.input_layernorm(x)
         if hd is not None:
             n = n * (1.0 + hd["ga"].to(n.dtype)) + hd["da"].to(n.dtype)
@@ -342,15 +426,20 @@ class LoopV3Model(nn.Module):
         store = store if store is not None else KVStore()
         C = chunk_size or T
         outs = []
-        for c0 in range(0, T, C):
-            outs.append(self._forward_chunk(input_ids[:, c0:c0 + C], k, kv_mode, store, stats, use_adapter))
-        return torch.cat(outs, dim=1)
+        prev, self._lora_on = self._lora_on, use_adapter
+        try:
+            for c0 in range(0, T, C):
+                outs.append(self._forward_chunk(input_ids[:, c0:c0 + C], k, kv_mode, store, stats, use_adapter))
+        finally:
+            self._lora_on = prev
+        return torch.cat([o.to(outs[0].device) for o in outs], dim=1)
 
     def _forward_chunk(self, ids, k, kv_mode, store: KVStore, stats: Optional[LoopStats], use_adapter: bool):
         cfg = self.cfg
         m = self.base.model
         B, T = ids.shape
         pos0 = store.n_past
+        ids = ids.to(m.embed_tokens.weight.device)
         x = m.embed_tokens(ids)
         pos = torch.arange(pos0, pos0 + T, device=ids.device)[None, :].expand(B, -1)
         cos, sin = m.rotary_emb(x, pos)
@@ -364,12 +453,14 @@ class LoopV3Model(nn.Module):
             for li in range(cfg.model_layers):
                 x = plain(li, x)
             store.n_past += T
-            return self.base.lm_head(m.norm(x))
+            return self._head(x)
 
         # input block
         for li in range(cfg.loop_start):
             x = plain(li, x)
-        h_in = x
+        dl = self._dev(cfg.loop_start)
+        k = k.to(dl)
+        h_in = x.to(dl)
         s = h_in
         K = int(k.max())
         final_kv: Dict[int, List[Tuple[torch.Tensor, torch.Tensor]]] = {li: [] for li in range(cfg.loop_start, cfg.loop_end)}
@@ -386,7 +477,7 @@ class LoopV3Model(nn.Module):
             ent = [] if stats is not None else None
             for li in range(cfg.loop_start, cfg.loop_end):
                 lc = self.layer[str(li)]
-                hd = lc.heads(c)
+                hd = lc.heads(c.to(self._dev(li)))
                 key = ("L", li, i) if kv_mode == "per_loop" else ("L", li)
                 reuse = final_kv[li][0] if (kv_mode == "first_loop" and i > 1) else None
                 r, kk, vv = self._run_layer(li, r, cos, sin, store.get(key), pos0, hd, lc, ent, reuse)
@@ -394,6 +485,7 @@ class LoopV3Model(nn.Module):
                     store.append(key, kk, vv)
                 elif reuse is None:
                     final_kv[li].append((kk, vv))
+            r = r.to(dl)
             if i == 1:
                 s_new = r
             else:
@@ -409,10 +501,10 @@ class LoopV3Model(nn.Module):
             s = s_new
         if kv_mode == "last_loop":
             # commit, per row, the K/V of that row's last executed loop (index k_row - 1)
-            sel = (k - 1).view(B, 1, 1, 1)
             for li, lst in final_kv.items():
                 kk = torch.stack([t[0] for t in lst], 0)            # [K, B, h, T, d]
                 vv = torch.stack([t[1] for t in lst], 0)
+                sel = (k - 1).to(kk.device).view(B, 1, 1, 1)
                 idx = sel.unsqueeze(0).expand(1, *kk.shape[1:])
                 store.append(("L", li), kk.gather(0, idx)[0], vv.gather(0, idx)[0])
         elif kv_mode == "first_loop":
@@ -424,15 +516,21 @@ class LoopV3Model(nn.Module):
         ck = self._cond_k(k) if cfg.cond_output_block else None
         for li in range(cfg.loop_end, cfg.model_layers):
             lc = self.layer[str(li)] if cfg.cond_output_block else None
-            hd = lc.heads(ck) if lc is not None else None
+            hd = lc.heads(ck.to(self._dev(li))) if lc is not None else None
             y, kk, vv = self._run_layer(li, x, cos, sin, store.get(("L", li)), pos0, hd, lc, None)
             store.append(("L", li), kk, vv)
             x = y
         store.n_past += T
-        return self.base.lm_head(m.norm(x))
+        return self._head(x)
+
+    def _head(self, x: torch.Tensor) -> torch.Tensor:
+        m = self.base.model
+        x = m.norm(x.to(m.norm.weight.device))
+        return self.base.lm_head(x.to(self.base.lm_head.weight.device))
 
     def _cond_k(self, k: torch.Tensor) -> torch.Tensor:
         """c_k per row: conditioning at i = k_row (progress τ = 1)."""
+        k = k.to(self._dev(self.cfg.loop_start))
         out = torch.empty(k.shape[0], self.cfg.d_cond, device=k.device)
         for kv in k.unique().tolist():
             rows = k == kv
@@ -445,6 +543,37 @@ def _same_shape_cfg(a: LoopV3Config, b: LoopV3Config) -> bool:
     da, db = asdict(a), asdict(b)
     da.pop("notes", None), db.pop("notes", None)
     return da == db
+
+
+# --------------------------------------------------------------------------------------------------
+# real-model loading (multi-GPU layer split)
+# --------------------------------------------------------------------------------------------------
+def split_device_map(n_layers: int, split_at: int, devices=("cuda:0", "cuda:1")) -> Dict[str, str]:
+    """HF device_map: layers [0, split_at) on devices[0], [split_at, n) plus norm/head on devices[1].
+    Default use: split_at = loop_start, so the whole recurrent block (and its k-fold activations) sits on
+    one card. For MiniCPM5 (28 x ~1.06 GB BF16 layers): GPU0 ≈ 13 GB, GPU1 ≈ 17 GB before activations."""
+    d0, d1 = devices
+    dm = {"model.embed_tokens": d0, "model.rotary_emb": d0, "model.norm": d1, "lm_head": d1}
+    for i in range(n_layers):
+        dm[f"model.layers.{i}"] = d0 if i < split_at else d1
+    return dm
+
+
+def load_base(path: str, split_at: int = 12, devices=("cuda:0", "cuda:1"), dtype=torch.bfloat16,
+              experts_impl: Optional[str] = "grouped_mm"):
+    """Load MiniCPM5-15B-A2.5B (HF format) split across two GPUs. Use the openbmb/MiniCPM5-15B-A2.5B repo."""
+    from transformers import AutoConfig, AutoModelForCausalLM
+
+    cfg = AutoConfig.from_pretrained(path)
+    kw = dict(dtype=dtype, device_map=split_device_map(cfg.num_hidden_layers, split_at, devices))
+    if experts_impl:
+        kw["experts_implementation"] = experts_impl
+    try:
+        model = AutoModelForCausalLM.from_pretrained(path, **kw)
+    except (TypeError, ValueError):  # older transformers: no experts_implementation kwarg
+        kw.pop("experts_implementation", None)
+        model = AutoModelForCausalLM.from_pretrained(path, **kw)
+    return model.eval()
 
 
 # --------------------------------------------------------------------------------------------------

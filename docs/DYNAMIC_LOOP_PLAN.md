@@ -93,6 +93,13 @@ A teacher is used for a domain only if it passes the **teacher-strength check** 
 
 Every source passes the decontamination rules in `docs/HF_RL_DATASETS_SPEC.md` §5, extended to the Blind Vault.
 
+### D9: Training hardware and efficiency (2× RTX 5090, 64 GB, PCIe)
+- **Placement:** the BF16 base (≈28 GiB) is split by layers with `split_device_map(split_at=loop_start)`: input block on GPU0 (≈13 GB), recurrent block, output block and head on GPU1 (≈17 GB). The k-fold loop activations stay on one card, and only the hidden state crosses PCIe between blocks. The BF16 teacher is the same frozen weights run with the adapter off, so it adds no memory.
+- **Track C** is limited to LoRA (all layers); full fine-tuning doesn't fit.
+- **Rollouts are the bottleneck** of on-policy training: PyTorch MoE decoding is slow. Order of fixes: (1) rollouts in PyTorch with the KV store for the pilot; (2) a minimal LoopV3 runtime in the llama.cpp engine (Phase 4.1 only, brought forward) for fast CUDA rollouts, with truncated importance sampling for the logprob mismatch; (3) optionally a vLLM model plugin.
+- **Training-step kernels:** grouped-GEMM experts (`transformers` built-in), SDPA with the causal fast path when a chunk has no cached prefix, per-layer activation checkpointing, `torch.compile` on the loop body, and a chunked full-vocabulary KL that never builds the whole `[T, 130K]` logit tensor (Liger-style fused linear+KL).
+- **Unsloth:** its speedups patch standard HF modules, which the LoopV3 forward bypasses, and the documented MiniCPM5 Unsloth path is single-GPU LoRA for the 1B model. Use it for the **no-loop control run** and possibly track C if it supports the 15B MoE on this setup; reuse its ideas (fused kernels, offloaded checkpointing) in the custom loop.
+
 ### D4: Assumptions to confirm
 - **Training hardware:** unknown. The plan assumes **≥ 48 GB total GPU memory** (for example 2× 24–32 GB) for BF16 frozen weights (28 GiB) plus adapters, with gradient checkpointing for k=4 unrolls. With less memory, use a 4-bit frozen base for the forward pass (QLoRA-style) and expect a small train/serve gap.
 - **Data:** keep the Stage-4 commercial-clean `Apache-2.0` lineage (`docs/HF_RL_DATASETS_SPEC.md`). Blind Vault rules stay as in `docs/PHASE11_TRAINING_RECIPE.md` §2: it is never used for selection, and is evaluated exactly once at release.
@@ -309,7 +316,7 @@ Starts after G2 has shown that looping helps; it reuses the reference module, da
 | G3 | — | *pending* | — |
 
 ## 5. Open questions
-1. Training hardware (affects D4 and how the base model is quantised during training). Track C needs about 4× 80 GB GPUs for full fine-tuning.
+1. ~~Training hardware~~ Resolved: 2× RTX 5090 (D9). Track C full fine-tuning would need about 4× 80 GB GPUs; on this hardware C is LoRA-only.
 2. Whether `K_max = 4` is worth it versus `K_max = 3`. A smaller `K` halves the unroll memory.
 3. Whether `reasoning_effort` should map to `k`, to the think budget, or to both.
 4. Whether hard early exit should come back in Phase 6+ as a learned per-token exit (Dory's exit gate already allows this in principle).
