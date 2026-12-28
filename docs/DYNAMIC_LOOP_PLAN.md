@@ -75,6 +75,8 @@ All on-policy distillation uses **full-vocabulary reverse KL on student rollouts
 | **Verifiable rewards** (RL, Phase 6) | Exceeds BF16-at-cap by rewarding correct answers *within* the budget | A, C |
 | **Stronger open models, per domain** (README table: Qwen3.8-27B leads on LiveCodeBench v6 90.3 vs 82.1 and GPQA 89.2 vs 84.4; figures not re-verified) | Verified, length-capped solutions, used only on prompts where BF16 MiniCPM5 fails at every `k`. Cross-tokenizer OPD (GOLD in TRL, or newer variants) only if that falls short. | C |
 
+**The student's frozen base is the shipped Q4_K_M weights, dequantised (`looped/gguf_student.py`), never BF16.** With a BF16 student, the identity-initialised adapter would make student and teacher identical at step 0, so the distillation loss *and its gradient* would be exactly zero. With the Q4 student the loss starts at the quantisation gap, and the adapter is fitted to the weights it will run on (quantisation-aware by construction).
+
 A teacher is used for a domain only if it passes the **teacher-strength check** (Phase 0.4). Long frontier traces aren't used in track A: earlier work in this repo found R1-style traces make timeouts worse at the token caps.
 
 ### D7: Trainable parameters
@@ -94,7 +96,10 @@ A teacher is used for a domain only if it passes the **teacher-strength check** 
 Every source passes the decontamination rules in `docs/HF_RL_DATASETS_SPEC.md` §5, extended to the Blind Vault.
 
 ### D9: Training hardware and efficiency (2× RTX 5090, 64 GB, PCIe)
-- **Placement:** the BF16 base (≈28 GiB) is split by layers with `split_device_map(split_at=loop_start)`: input block on GPU0 (≈13 GB), recurrent block, output block and head on GPU1 (≈17 GB). The k-fold loop activations stay on one card, and only the hidden state crosses PCIe between blocks. The BF16 teacher is the same frozen weights run with the adapter off, so it adds no memory.
+- **Placement:** two separate frozen bases.
+  - **Teacher:** stock BF16 (≈28 GiB), forward-only. Layers 0–23 on GPU0 (≈24 GiB), 24–27 plus the head on GPU1 (≈4 GiB), via `split_device_map`.
+  - **Student:** Q4_K_M from the GGUF (`load_student_from_gguf`), all on GPU1: routed experts stay packed (≈8 GB) and are dequantised one layer at a time in the forward; the rest is BF16 (≈2.6 GB). Adapter, LoRA and the k-fold training activations also sit on GPU1 (≈16 GB free for them with checkpointing).
+  - Only token ids and the teacher's final hidden states cross PCIe; the KL is computed on GPU1 from those, in chunks of the vocabulary.
 - **Track C** is limited to LoRA (all layers); full fine-tuning doesn't fit.
 - **Rollouts are the bottleneck** of on-policy training: PyTorch MoE decoding is slow. Order of fixes: (1) rollouts in PyTorch with the KV store for the pilot; (2) a minimal LoopV3 runtime in the llama.cpp engine (Phase 4.1 only, brought forward) for fast CUDA rollouts, with truncated importance sampling for the logprob mismatch; (3) optionally a vLLM model plugin.
 - **Training-step kernels:** grouped-GEMM experts (`transformers` built-in), SDPA with the causal fast path when a chunk has no cached prefix, per-layer activation checkpointing, `torch.compile` on the loop body, and a chunked full-vocabulary KL that never builds the whole `[T, 130K]` logit tensor (Liger-style fused linear+KL).
@@ -313,6 +318,7 @@ Starts after G2 has shown that looping helps; it reuses the reference module, da
 | D1a | 2026-12-27 | Add `first_loop` as a third KV candidate in Phase 3 | Reference shows it is identity at init, chunk-invariant and 1× KV (tests U1/U5/U7) |
 | D5 | 2026-12-27 | Router bias at logit level (pre-sigmoid), not on `e_score_correction_bias` | The selection-only bias has zero gradient |
 | D6–D8 | 2026-12-27 | Objective A primary, C stretch; BF16 stock under the same cap as the primary teacher; LoRA on the recurrent layers from Phase 2; D8 data mix; mandatory no-loop control run | User's choice of objectives; cross-tokenizer limits on outside teachers; retrofit literature (arXiv 2511.07384, 2608.18171, 2610.33517) |
+| D10 | 2026-12-28 | Student base = dequantised Q4_K_M GGUF, teacher = BF16; adapter path made bit-exact with HF at init in bf16 | A BF16 student gives zero loss and zero gradient at init; real-model checks (bit-exact dequant vs `gguf`, tensor mapping vs BF16 at ≥0.996 cosine, packed = materialised experts) |
 | G3 | — | *pending* | — |
 
 ## 5. Open questions

@@ -399,7 +399,8 @@ class LoopV3Model(nn.Module):
         if lc is not None and lc.has_lora:
             m = m + (torch.sigmoid(hd["lg"]) * lc.lora_B(lc.lora_A(n2.float()))).to(m.dtype)
         if hd is not None:
-            out = x + (1.0 + hd["zeta"].to(x.dtype)) * (a + m)
+            sz = 1.0 + hd["zeta"].to(x.dtype)   # (x + sz·a) + sz·m: same op order as HF, so bit-exact at ζ=0
+            out = (x + sz * a) + sz * m
         else:
             out = h + m
         return out, k, v
