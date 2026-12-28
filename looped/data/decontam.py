@@ -46,9 +46,9 @@ BLOCKLIST = [  # spec §5 items 3–4
     r"wildcard (?:pattern )?match|\bis_match\b", r"decode_string|3\[a2\[c\]\]", r"max_sliding_window|sliding window maximum",
     r"\bquery_path\b", r"\btokenbucket\b|token bucket", r"spiral_order|spiral order",
     r"snail\b.{0,120}\b(?:climb|crawl)\w*\b.{0,120}\b(?:pole|well|wall)\b", r"three light switches|3 light switches|three (?:light )?bulbs",
-    r"25 countries.{0,120}alphabetical", r"1/a \+ 1/b = 1/12|\\frac\{1\}\{a\} \+ \\frac\{1\}\{b\} = \\frac\{1\}\{12\}",
+    r"25 countries.{0,120}alphabetical", r"1/a\s*\+\s*1/b\s*=\s*1/12|\\frac\{1\}\{a\}\s*\+\s*\\frac\{1\}\{b\}\s*=\s*\\frac\{1\}\{12\}",
     r"at least one of us is a knave", r"mutilated chessboard", r"banana.{0,120}no (?:two )?adjacent a",
-    r"7\^\{?2026\}? (?:mod|\\bmod|\\pmod)", r"2\^\{?100\}? \+ 3\^\{?100\}?",
+    r"7\s*\^\s*\{?2026\}?\s*(?:mod|\\bmod|\\pmod|\\mod)", r"2\s*\^\s*\{?100\}?\s*\+\s*3\s*\^\s*\{?100\}?",
 ]
 _BLOCK = re.compile("|".join(f"(?:{p})" for p in BLOCKLIST), re.I | re.S)
 
@@ -145,14 +145,21 @@ def build_index(cache_dir: str, extra_jsonl: Iterable[str] = (), offline: bool =
                 idx.add(f"gate:{it['id']}", it["prompt"])
             report[f"gate/{f}"] = len(items)
     cache = os.path.join(cache_dir, "blind_vault.json")
-    if os.path.exists(cache):
-        bv = json.load(open(cache))
-    elif offline:
-        bv = {}
-    else:
+    required = {f"{ds}:{cfg}" for ds, cfg, _, _ in BLIND_VAULT}
+    bv = json.load(open(cache)) if os.path.exists(cache) else None
+    if bv is not None and (required - set(bv) or not all(bv[k] for k in required)):
+        if offline:
+            raise RuntimeError(f"{cache} is incomplete (missing or empty: {sorted(k for k in required if not bv.get(k))}); "
+                               "rerun without --offline to refetch the Blind Vault")
+        bv = None                                   # refetch: decontamination must cover all 12 benchmarks
+    if bv is None and offline:
+        raise RuntimeError(f"--offline but no Blind Vault cache at {cache}; run once online (or copy the cache) first")
+    if bv is None:
         bv = {}
         for ds, cfg, split, fields in BLIND_VAULT:
             rows = fetch_viewer_rows(ds, cfg, split)
+            if not rows:
+                raise RuntimeError(f"Blind Vault {ds}:{cfg}/{split} returned no rows; refusing to build without it")
             texts = []
             for r in rows:
                 for fld in fields:
@@ -172,7 +179,8 @@ def build_index(cache_dir: str, extra_jsonl: Iterable[str] = (), offline: bool =
         n = 0
         for line in open(p):
             r = json.loads(line)
-            t = r.get("prompt") or r.get("question") or (r.get("messages") or [{}])[-1].get("content", "")
+            t = r.get("prompt") or r.get("question") or "\n".join(
+                str(m.get("content") or "") for m in (r.get("messages") or []))      # whole conversation
             idx.add(f"extra:{os.path.basename(p)}:{n}", t)
             n += 1
         report[f"extra/{os.path.basename(p)}"] = n

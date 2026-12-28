@@ -26,7 +26,7 @@ CODE_SUFFIX = ("\n\nWrite a complete Python 3 program that reads from standard i
 
 
 def stream_jsonl(url: str, cache_path: str, max_bytes: Optional[int] = None, max_line_bytes: int = 4 << 20,
-                 shrink: Optional[Callable[[dict], Optional[dict]]] = None) -> Iterator[dict]:
+                 shrink: Optional[Callable[[dict], Optional[dict]]] = None, offline: bool = False) -> Iterator[dict]:
     """Yield JSON rows; the rows read are cached (after `shrink`, if given) for reproducible rebuilds."""
     if os.path.exists(cache_path):
         with open(cache_path, "rb") as f:
@@ -34,12 +34,27 @@ def stream_jsonl(url: str, cache_path: str, max_bytes: Optional[int] = None, max
                 if line.strip():
                     yield json.loads(line)
         return
+    if offline:
+        raise FileNotFoundError(f"--offline and no cached copy at {cache_path} (source {url})")
     os.makedirs(os.path.dirname(cache_path), exist_ok=True)
     tmp = cache_path + ".part"
-    read = 0
+    read, capped = 0, False
+
+    def emit(line: bytes) -> None:
+        if line.strip() and len(line) <= max_line_bytes:
+            if shrink is not None:
+                row = shrink(json.loads(line))
+                if row is None:
+                    return
+                line = json.dumps(row, ensure_ascii=False).encode()
+            out.write(line + b"\n")
+
     with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=120) as r, open(tmp, "wb") as out:
         buf, skipping = b"", False
-        while max_bytes is None or read < max_bytes:
+        while True:
+            if max_bytes is not None and read >= max_bytes:
+                capped = True                   # stopped mid-file: the buffered tail is a partial row
+                break
             chunk = r.read(1 << 20)
             if not chunk:
                 break
@@ -55,13 +70,9 @@ def stream_jsonl(url: str, cache_path: str, max_bytes: Optional[int] = None, max
                 if skipping:
                     skipping = False
                     continue
-                if line.strip() and len(line) <= max_line_bytes:
-                    if shrink is not None:
-                        row = shrink(json.loads(line))
-                        if row is None:
-                            continue
-                        line = json.dumps(row, ensure_ascii=False).encode()
-                    out.write(line + b"\n")
+                emit(line)
+        if not capped and not skipping and buf.strip():   # natural EOF: last row had no trailing newline
+            emit(buf)
     os.replace(tmp, cache_path)
     yield from stream_jsonl(url, cache_path)
 
@@ -196,37 +207,39 @@ def _rg_scoreable():
 
 
 def load_source(name: str, cache: str, max_chars: int, seed: int = 0, max_bytes: Optional[int] = None,
-                lc_max_chars: int = 32000) -> Iterator[dict]:
+                lc_max_chars: int = 32000, offline: bool = False) -> Iterator[dict]:
+    import functools
+    stream_jsonl_ = functools.partial(stream_jsonl, offline=offline)
     U = "openbmb/UltraData-RL-2609"
     rng = random.Random(seed)
     c = lambda *p: os.path.join(cache, *p)
     if name == "ultradata_rl_math":
         for i in range(1, 5):
-            for r in stream_jsonl(HF.format(repo=U, path=f"data/Math/Math_part-{i}-of-4.jsonl"), c("ultra", f"math{i}.jsonl")):
+            for r in stream_jsonl_(HF.format(repo=U, path=f"data/Math/Math_part-{i}-of-4.jsonl"), c("ultra", f"math{i}.jsonl")):
                 yield norm_ultra_math(r)
     elif name == "ultradata_rl_knowledge":
         for i in (1, 2):
-            for r in stream_jsonl(HF.format(repo=U, path=f"data/Knowledge/Knowledge_part-{i}-of-2.jsonl"), c("ultra", f"know{i}.jsonl")):
+            for r in stream_jsonl_(HF.format(repo=U, path=f"data/Knowledge/Knowledge_part-{i}-of-2.jsonl"), c("ultra", f"know{i}.jsonl")):
                 yield norm_ultra_knowledge(r)
     elif name == "ultradata_rl_long_context":
-        for r in stream_jsonl(HF.format(repo=U, path="data/Long_Context/Long_Context_part-1-of-2.jsonl"),
+        for r in stream_jsonl_(HF.format(repo=U, path="data/Long_Context/Long_Context_part-1-of-2.jsonl"),
                               c("ultra", "lc1_head.jsonl"), max_bytes=max_bytes or (200 << 20)):
             yield norm_ultra_long_context(r, lc_max_chars)
     elif name == "ultradata_rl_code":
-        for r in stream_jsonl(HF.format(repo=U, path="data/Code/Code_part-01-of-12.jsonl"), c("ultra", "code1_head_v2.jsonl"),
+        for r in stream_jsonl_(HF.format(repo=U, path="data/Code/Code_part-01-of-12.jsonl"), c("ultra", "code1_head_v2.jsonl"),
                               max_bytes=max_bytes or (3 << 30), max_line_bytes=128 << 20, shrink=shrink_code_row):
             yield norm_ultra_code(r)
     elif name == "nemotron_rl_qa_abstention":
-        for r in stream_jsonl(HF.format(repo="nvidia/Nemotron-RL-QA-Abstention-v1", path="data/train.jsonl"), c("nemo", "abst.jsonl")):
+        for r in stream_jsonl_(HF.format(repo="nvidia/Nemotron-RL-QA-Abstention-v1", path="data/train.jsonl"), c("nemo", "abst.jsonl")):
             yield norm_abstention(r)
     elif name == "nemotron_rl_reasoning_gym":
         ok = _rg_scoreable()
-        for r in stream_jsonl(HF.format(repo="nvidia/Nemotron-RL-ReasoningGym-v1", path="data/train.jsonl"), c("nemo", "rg.jsonl")):
+        for r in stream_jsonl_(HF.format(repo="nvidia/Nemotron-RL-ReasoningGym-v1", path="data/train.jsonl"), c("nemo", "rg.jsonl")):
             yield norm_reasoning_gym(r, ok)
     elif name == "ultradata_sft_agent":
         A = "openbmb/UltraData-SFT-Agent-2609"
         for part in ("Tool_Use/Tool_Use_part-5-of-9", "General_Agent/General_Agent_part-16-of-32"):
-            for r in stream_jsonl(HF.format(repo=A, path=f"data/{part}.jsonl"), c("agent", part.split("/")[1] + "_head.jsonl"),
+            for r in stream_jsonl_(HF.format(repo=A, path=f"data/{part}.jsonl"), c("agent", part.split("/")[1] + "_head.jsonl"),
                                   max_bytes=max_bytes or (60 << 20)):
                 yield norm_agent(r, rng, max_chars)
     else:

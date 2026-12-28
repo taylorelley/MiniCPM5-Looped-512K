@@ -88,7 +88,7 @@ A teacher is used for a domain only if it passes the **teacher-strength check** 
 |---|---|---|---|
 | Math, code, STEM knowledge, long-context | `openbmb/UltraData-RL-2609` (≈86K prompts with verifiable answers) | Apache-2.0 + upstream | Built for MiniCPM5-2B; the card forbids reposting it unchanged; its math draws on DAPO/DeepScaleR/DeepMath, so decontaminate against the Blind Vault |
 | Tool use and agent format | `openbmb/UltraData-SFT-Agent-2609` (≈500K) | Apache-2.0 | Part of the 15B's own post-training; used as a format anchor (KL target), not to teach new skills |
-| Abstention | `nvidia/Nemotron-RL-QA-Abstention-v1` | CC-BY-4.0 | Map `\boxed{[IDK]}` to the abstention format the eval suite expects |
+| Abstention | `nvidia/Nemotron-RL-QA-Abstention-v1` | CC-BY-4.0, plus CC BY-SA 4.0 on some rows (kept per row) | Map `\boxed{[IDK]}` to the abstention format the eval suite expects |
 | Multi-step reasoning | `nvidia/Nemotron-RL-ReasoningGym-v1` | CC-BY-4.0 | Procedural, compositional tasks, where depth should help; inspect before use |
 | Existing curated mix | `docs/HF_RL_DATASETS_SPEC.md` | per row | Reuse as is |
 | Hard math (track C) | `nvidia/Nemotron-SFT-Math-v4` problems | CC-BY-4.0 / CC-BY-SA-4.0 | Use the problems; length-cap any reference traces |
@@ -226,7 +226,7 @@ Each phase ends in a gate. **Dev gates** use the existing suites:
 
 ### Phase 2: Stage 1, training with randomized `k` (adapters only)
 - **Trainable:** the v3 adapter plus LoRA (r = 32) on the attention and MoE weights of the recurrent layers (D7).
-- **Objective:** on-policy distillation, reusing the `train_loop_v2_opsd.py` pipeline. Student rollouts run under the token cap; the teacher is **stock BF16 under the same cap** (D6), plus a CE anchor on verified-correct traces. Prompts come from the D8 mix. Prefer this to off-policy SFT on external agent trajectories, which can pull a frozen-base model off-distribution.
+- **Objective:** on-policy distillation, reusing the `train_loop_v2_opsd.py` pipeline. Student rollouts run under the token cap; the teacher is **stock BF16 under the same cap** (D6), plus a CE anchor on verified-correct traces (`--ce-weight`, default 0.1; both the looped and control runs use it). Each run gets its own `--out` directory (defaults `runs/p2-loop` / `runs/p2-noloop`; the trainer refuses a non-empty one), and `--init-adapter` is a weights-only warm start, not an exact resume. Prompts come from the D8 mix. Prefer this to off-policy SFT on external agent trajectories, which can pull a frozen-base model off-distribution.
 - **Control run (required):** the same data, objective and LoRA, **without loops** (k = 1 only, no v3 adapter). Gains are credited to looping only where the looped model beats this control.
 - **Loop schedule:** following Dory, `k ~ U{1,2,3,4}` per microbatch, with **10% of microbatches pinned to `k=1`**. Add a KL-to-stock regulariser at `k=1` to protect the base behaviour.
 - **Monitoring:**

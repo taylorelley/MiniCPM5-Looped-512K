@@ -52,6 +52,7 @@ class BudgetRule:
     think_close: int = THINK_CLOSE
     think_open: int = THINK_OPEN
     im_end: int = IM_END
+    im_start: int = 130072
 
 
 @dataclass
@@ -73,6 +74,8 @@ class BudgetState:
             self.in_think, self.think_count, self.just_closed = True, 0, False
         elif tok == rule.think_close:
             self.in_think, self.just_closed, self.ans_count = False, True, 0
+        elif tok in (rule.im_start, rule.im_end):       # chat boundary: engine clears all budget state
+            self.in_think, self.think_count, self.just_closed, self.ans_count = False, 0, False, 0
         elif self.in_think:
             self.think_count += int(count)
         elif self.just_closed:
@@ -160,18 +163,35 @@ def generate(model: LoopV3Model, prompt_ids: List[int], k: torch.Tensor, max_new
 # --------------------------------------------------------------------------------------------------
 def reverse_kl_chunked(h_s: torch.Tensor, head_s: Callable, h_t: torch.Tensor, head_t: Callable,
                        bias_rows: Sequence[Dict[int, float]], chunk: int = 256, clamp: float = 10.0,
-                       targets: Optional[torch.Tensor] = None, nll_out: Optional[list] = None) -> torch.Tensor:
+                       targets: Optional[torch.Tensor] = None, nll_out: Optional[list] = None,
+                       backward_scale: Optional[float] = None, ce_weight: float = 0.0) -> torch.Tensor:
     """Sum over positions of KL(p_s || p_t), full vocabulary, never materialising [T, V] at once.
-    h_s: student final-norm hidden [N, H] (requires grad); h_t: teacher's, detached, same device."""
+    h_s: student final-norm hidden [N, H] (requires grad); h_t: teacher's, detached, same device.
+
+    backward_scale=None: returns a differentiable total (each chunk's vocabulary-sized intermediates stay alive
+    until the caller's backward). backward_scale=s: backpropagates s * (KL + ce_weight * NLL) chunk by chunk into a
+    detached copy of h_s, so only one chunk's [chunk, V] intermediates exist at a time, then pushes the accumulated
+    gradient through h_s once. Returns detached totals in that mode."""
+    fused = backward_scale is not None and h_s.requires_grad
+    h = h_s.detach().requires_grad_(True) if fused else h_s
     total = h_s.new_zeros((), dtype=torch.float32)
-    for c in range(0, h_s.shape[0], chunk):
+    for c in range(0, h.shape[0], chunk):
         rows = bias_rows[c:c + chunk]
-        ls = F.log_softmax(_apply_bias(head_s(h_s[c:c + chunk]).float(), rows), -1)
+        ls = F.log_softmax(_apply_bias(head_s(h[c:c + chunk]).float(), rows), -1)
         with torch.no_grad():
             lt = F.log_softmax(_apply_bias(head_t(h_t[c:c + chunk]).float(), rows), -1)
-        total = total + (ls.exp() * (ls - lt).clamp(-clamp, clamp)).sum()
+        kl = (ls.exp() * (ls - lt).clamp(-clamp, clamp)).sum()
+        nll = None
         if targets is not None:                 # student NLL of its own (verified-correct) tokens, same chunk
-            nll_out.append(-ls.gather(1, targets[c:c + chunk, None].to(ls.device)).sum())
+            nll = -ls.gather(1, targets[c:c + chunk, None].to(ls.device)).sum()
+            if nll_out is not None:
+                nll_out.append(nll.detach() if fused else nll)
+        if fused:
+            ((kl + (ce_weight * nll if nll is not None else 0.0)) * backward_scale).backward()
+            kl = kl.detach()
+        total = total + kl
+    if fused and h.grad is not None:
+        h_s.backward(h.grad)
     return total
 
 
@@ -209,7 +229,7 @@ class TrainCfg:
     eos_id: int = IM_END
     out: str = "runs/p2"
     log_stats: bool = True
-    ce_weight: float = 0.0               # NLL on the student's own rollouts that the verifier scores 1.0
+    ce_weight: float = 0.1               # NLL on the student's own rollouts that the verifier scores 1.0 (D7 anchor)
 
 
 def sample_k(cfg: TrainCfg, rng: random.Random) -> int:
@@ -267,11 +287,12 @@ class Trainer:
             rule = BudgetRule(budget=self.rng.choice(list(c.budgets)), ramp=c.ramp, im_end=c.eos_id)
             comps = generate(s, p, ks, c.max_new, rule, c.temperature, c.top_p, eos=(c.eos_id,), kv_mode=c.kv_mode,
                              gen=self.gen)
+            in_think = BudgetState.from_prompt(p, rule).in_think     # prompt ends inside <think>
             for comp, k in zip(comps, ks):
                 rw = None
                 if rec is not None and self.decode is not None:
                     from data.verify import score
-                    rw = score(rec, self.decode(comp))
+                    rw = score(rec, self.decode(comp), in_think=in_think)
                 rollouts.append((p, comp, int(k), rule, rw))
         t_gen = time.time() - t0
         s.train()
@@ -296,9 +317,8 @@ class Trainer:
             ce = c.ce_weight > 0 and rw is not None and rw >= 1.0
             nll: list = []
             tgt = torch.tensor(comp, device=hs_c.device) if ce else None
-            kl = reverse_kl_chunked(hs_c, s.base.lm_head, ht_c, self.t.lm_head, rows, c.kl_chunk, targets=tgt, nll_out=nll)
-            loss = kl + (c.ce_weight * sum(nll) if ce else 0.0)
-            (loss / max(1, n_tok)).backward()
+            kl = reverse_kl_chunked(hs_c, s.base.lm_head, ht_c, self.t.lm_head, rows, c.kl_chunk, targets=tgt,
+                                    nll_out=nll, backward_scale=1.0 / max(1, n_tok), ce_weight=c.ce_weight)
             per_k.setdefault(k, []).append(float(kl.detach()) / len(comp))
         gn = torch.nn.utils.clip_grad_norm_([p for g in self.opt.param_groups for p in g["params"]], c.grad_clip)
         self.opt.step()
@@ -324,8 +344,9 @@ class Trainer:
     def save(self):
         path = os.path.join(self.cfg.out, f"step{self.step_i:05d}.loopbin")
         self.s.save_adapter(path)
-        torch.save({"opt": self.opt.state_dict(), "step": self.step_i, "rng": self.rng.getstate()},
-                   os.path.join(self.cfg.out, "trainer_state.pt"))
+        # Kept for inspection; there is no exact resume (--init-adapter is a weights-only warm start).
+        torch.save({"opt": self.opt.state_dict(), "step": self.step_i, "rng": self.rng.getstate(),
+                    "gen": self.gen.get_state()}, os.path.join(self.cfg.out, "trainer_state.pt"))
         return path
 
     def run(self):
@@ -373,8 +394,10 @@ def main(argv=None) -> int:
     ap.add_argument("--student-gguf")
     ap.add_argument("--teacher-dir", help="HF dir/repo of stock BF16 MiniCPM5-15B-A2.5B (also gives config/tokenizer)")
     ap.add_argument("--prompts", help="JSONL with 'prompt' or 'messages'")
-    ap.add_argument("--init-adapter", help="resume from a .loopbin v3")
-    ap.add_argument("--out", default="runs/p2")
+    ap.add_argument("--init-adapter", help="warm start from a .loopbin v3: weights only (fresh optimizer, step 0, "
+                    "new RNG); not an exact resume")
+    ap.add_argument("--out", help="run directory (default runs/p2-loop or runs/p2-noloop); must be new or empty")
+    ap.add_argument("--overwrite", action="store_true", help="allow writing into a run directory that has artifacts")
     ap.add_argument("--tiny", action="store_true", help="CPU smoke test on random tiny models")
     ap.add_argument("--no-loop", action="store_true", help="control run: base LoRA only, k = 1")
     ap.add_argument("--steps", type=int, default=200)
@@ -394,8 +417,13 @@ def main(argv=None) -> int:
     ap.add_argument("--grad-ckpt", action="store_true")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--save-every", type=int, default=50)
-    ap.add_argument("--ce-weight", type=float, default=0.0, help="NLL weight on verified-correct own rollouts")
+    ap.add_argument("--ce-weight", type=float, default=0.1,
+                    help="NLL weight on verified-correct own rollouts (plan D7 anchor; 0 = KL only)")
     a = ap.parse_args(argv)
+    a.out = a.out or ("runs/p2-noloop" if a.no_loop else "runs/p2-loop")
+    if os.path.isdir(a.out) and os.listdir(a.out) and not a.overwrite:
+        ap.error(f"{a.out} already holds artifacts; pick a new --out (the looped and control runs must not share "
+                 "one) or pass --overwrite")
     cfg = TrainCfg(steps=a.steps, prompts_per_step=a.prompts_per_step, group=a.group, k_max=a.k_max, no_loop=a.no_loop,
                    lr=a.lr, lr_lora=a.lr_lora, max_new=a.max_new, budgets=[int(x) for x in a.budgets.split(",")],
                    kv_mode=a.kv_mode, seed=a.seed, out=a.out, save_every=a.save_every, ce_weight=a.ce_weight)

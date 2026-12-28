@@ -251,7 +251,6 @@ class LoopV3Model(nn.Module):
         self.base_lora = nn.ModuleDict(bl)
         self.gradient_checkpointing = False
         self._lora_on = True
-        self.loop_enabled = True      # False: base LoRA only, no loop/conditioning (no-loop control run)
         self.place()
 
     # ---------------------------------------------------------------- device placement
@@ -289,6 +288,15 @@ class LoopV3Model(nn.Module):
         return y if d is None else y + d
 
     # ---------------------------------------------------------------- adapter (de)serialisation
+    @property
+    def loop_enabled(self) -> bool:
+        """False: base LoRA only, no loop/conditioning (no-loop control run). Persisted in the .loopbin config."""
+        return self.cfg.loop_enabled
+
+    @loop_enabled.setter
+    def loop_enabled(self, v: bool) -> None:
+        self.cfg.loop_enabled = bool(v)
+
     def adapter_state(self) -> Dict[str, torch.Tensor]:
         return {k: v for k, v in self.state_dict().items() if not k.startswith("base.")}
 
@@ -299,10 +307,13 @@ class LoopV3Model(nn.Module):
         cfg, tensors = load_loopv3(path)
         assert cfg == self.cfg or _same_shape_cfg(cfg, self.cfg), "adapter config mismatch"
         sd = {k: torch.from_numpy(np.asarray(v)) for k, v in tensors.items()}
-        missing, unexpected = self.load_state_dict(sd, strict=False)
-        missing = [m for m in missing if not m.startswith("base.")]
-        if missing or unexpected:
-            raise ValueError(f"adapter mismatch: missing={missing} unexpected={unexpected}")
+        want = self.adapter_state()
+        missing, unexpected = sorted(set(want) - set(sd)), sorted(set(sd) - set(want))
+        bad = [k for k in set(sd) & set(want) if tuple(sd[k].shape) != tuple(want[k].shape)]
+        if missing or unexpected or bad:                 # checked before anything is copied: model left unchanged
+            raise ValueError(f"adapter mismatch: missing={missing} unexpected={unexpected} shape={sorted(bad)}")
+        self.load_state_dict(sd, strict=False)
+        self.loop_enabled = cfg.loop_enabled
 
     def adapter_parameters(self):
         return [p for n, p in self.named_parameters() if not n.startswith("base.")]
@@ -384,8 +395,7 @@ class LoopV3Model(nn.Module):
                stats_out: Optional[list], cur_kv=None):
         L = self.base.model.layers[li]
         dev = L.input_layernorm.weight.device
-        if x.device != dev:
-            x, cos, sin = x.to(dev), cos.to(dev), sin.to(dev)
+        x, cos, sin = x.to(dev), cos.to(dev), sin.to(dev)          # no-ops when already there
         if hd is not None and next(iter(hd.values())).device != dev:
             hd = {kk: vv.to(dev) for kk, vv in hd.items()}
         n = L.input_layernorm(x)
@@ -549,7 +559,8 @@ class LoopV3Model(nn.Module):
 def _same_shape_cfg(a: LoopV3Config, b: LoopV3Config) -> bool:
     from dataclasses import asdict
     da, db = asdict(a), asdict(b)
-    da.pop("notes", None), db.pop("notes", None)
+    for k in ("notes", "loop_enabled"):           # loop_enabled is a mode, not a shape
+        da.pop(k, None), db.pop(k, None)
     return da == db
 
 

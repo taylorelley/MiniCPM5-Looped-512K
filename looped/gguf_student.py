@@ -90,7 +90,7 @@ class PackedExperts(nn.Module):
     """Holds Q4_K/Q6_K expert stacks and exposes HF-layout `gate_up_proj` / `down_proj` on access,
     so the stock transformers experts forward (grouped_mm etc.) runs unchanged."""
 
-    def __init__(self, hf_experts: nn.Module, gate, up, down):
+    def __init__(self, hf_experts: nn.Module, gate, up, down, dtype: torch.dtype = torch.bfloat16):
         super().__init__()
         # copy the non-parameter attributes the experts implementation reads
         internal = set(vars(nn.Module()).keys())
@@ -106,7 +106,7 @@ class PackedExperts(nn.Module):
         for name, (arr, qtype, shape) in (("gate", gate), ("up", up), ("down", down)):
             self.register_buffer(f"{name}_q", arr, persistent=False)
             self.meta[name] = (qtype, tuple(shape))
-        self.dtype = torch.bfloat16
+        self.dtype = dtype              # must match the model's activation dtype
 
     def _w(self, name):
         qtype, shape = self.meta[name]
@@ -207,7 +207,7 @@ def load_student_from_gguf(gguf_path: str, config_path: str, device="cpu", dtype
         for g in ("gate", "up", "down"):
             t = T[f"blk.{li}.ffn_{g}_exps.weight"]
             parts.append((_tensor_bytes(t).to(device), t.tensor_type.name, _logical_shape(t)))
-        mlp.experts = PackedExperts(mlp.experts, *parts)
+        mlp.experts = PackedExperts(mlp.experts, *parts, dtype=dtype)
     # remaining meta tensors = non-persistent buffers (rotary inv_freq): rebuild on device
     with torch.device(device):
         model.model.rotary_emb = type(model.model.rotary_emb)(config=cfg)

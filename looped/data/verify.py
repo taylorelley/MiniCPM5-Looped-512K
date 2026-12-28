@@ -32,8 +32,10 @@ from eval_suite import ABSTENTION_PATTERNS, extract_boxed, normalize_math_val  #
 THINK_CLOSE = "</think>"
 
 
-def final_answer(text: str) -> Optional[str]:
-    if "<think>" in text and THINK_CLOSE not in text:
+def final_answer(text: str, in_think: bool = False) -> Optional[str]:
+    """in_think: the prompt already opened <think> (the chat template ends with "<think>\n"), so a completion
+    without </think> is unfinished reasoning, not an answer."""
+    if (in_think or "<think>" in text) and THINK_CLOSE not in text:
         return None
     ans = text.rsplit(THINK_CLOSE, 1)[-1]
     return ans.replace("<|im_end|>", "").strip()
@@ -51,7 +53,10 @@ def _clean_latex(s: str) -> str:
 
 
 def _math_eq(got: str, exp: str, tol: float = 1e-6) -> bool:
-    g, e = normalize_math_val(_clean_latex(got)), normalize_math_val(_clean_latex(exp))
+    try:
+        g, e = normalize_math_val(_clean_latex(got)), normalize_math_val(_clean_latex(exp))
+    except (ArithmeticError, ValueError, TypeError):      # e.g. \frac{1}{0}
+        return False
     if isinstance(g, float) and isinstance(e, float):
         return abs(g - e) <= max(tol, 1e-9 * max(1.0, abs(e)))
     return str(g).lower() == str(e).lower()
@@ -89,6 +94,8 @@ def v_mcq(rec, ans):
         return 1.0
     if gl in opts and gl != gt_letter:
         return 0.0
+    if gt_letter in opts and _norm_text(got) == _norm_text(opts[gt_letter]):
+        return 1.0
     return float(_norm_text(got) == _norm_text(gt) or _math_eq(got, gt))
 
 
@@ -99,7 +106,11 @@ def v_short(rec, ans):
         return 0.0
     if g == e:
         return 1.0
-    return float(e in g and len(g) <= 3 * len(e) + 40)
+    if len(g) > 3 * len(e) + 40:
+        return 0.0
+    if re.fullmatch(r"-?\d+(?:\.\d+)?", e):        # numeric gold: an exact number in the answer, not "150" for "50"
+        return float(any(_math_eq(n, e) for n in re.findall(r"(?<![\w.])-?\d+(?:\.\d+)?(?![\w.]|\.\d)", g)))
+    return float(re.search(r"(?<!\w)" + re.escape(e) + r"(?!\w)", g) is not None)
 
 
 def _abstained(ans: str) -> bool:
@@ -129,7 +140,16 @@ def v_reasoning_gym(rec, ans):
 _CODE = re.compile(r"```(?:python|py|python3)?\s*\n(.*?)```", re.S)
 
 
-def v_code_io(rec, ans, timeout: float = 4.0, mem_mb: int = 1024):
+def _kill_group(p: subprocess.Popen) -> None:
+    import signal
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    p.wait()
+
+
+def v_code_io(rec, ans, timeout: float = 4.0, mem_mb: int = 1024, out_bytes: int = 1 << 20):
     blocks = _CODE.findall(ans)
     if not blocks:
         return 0.0
@@ -144,14 +164,29 @@ def v_code_io(rec, ans, timeout: float = 4.0, mem_mb: int = 1024):
             import resource
             resource.setrlimit(resource.RLIMIT_AS, (mem_mb << 20, mem_mb << 20))
             resource.setrlimit(resource.RLIMIT_CPU, (int(timeout) + 1, int(timeout) + 1))
+            resource.setrlimit(resource.RLIMIT_FSIZE, (out_bytes, out_bytes))   # bounds stdout/stderr files
 
-        for t in tests:
-            try:
-                p = subprocess.run([sys.executable, "-I", path], input=t["input"], capture_output=True, text=True,
-                                   timeout=timeout, cwd=d, preexec_fn=limits, env={"PATH": "/usr/bin:/bin"})
-            except subprocess.TimeoutExpired:
+        for i, t in enumerate(tests):
+            inp, out, err = (os.path.join(d, f"{n}{i}") for n in ("in", "out", "err"))
+            with open(inp, "w") as f:
+                f.write(t["input"])
+            with open(inp, "rb") as fi, open(out, "wb") as fo, open(err, "wb") as fe:
+                # own session/process group: everything the program spawns is killed with it
+                p = subprocess.Popen([sys.executable, "-I", path], stdin=fi, stdout=fo, stderr=fe, cwd=d,
+                                     preexec_fn=limits, start_new_session=True, env={"PATH": "/usr/bin:/bin"})
+                try:
+                    rc = p.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    rc = None
+                finally:
+                    _kill_group(p)
+            if rc != 0:
                 return 0.0
-            if p.returncode != 0 or p.stdout.split() != t["output"].split():
+            try:
+                got = open(out, "rb").read(out_bytes + 1).decode("utf-8")
+            except UnicodeDecodeError:
+                return 0.0
+            if got.split() != t["output"].split():
                 return 0.0
     return 1.0
 
@@ -175,12 +210,12 @@ def gold_ok(rec: Dict[str, Any]) -> bool:
     return g is None or score(rec, g) == 1.0
 
 
-def score(rec: Dict[str, Any], completion: str) -> Optional[float]:
-    """None = this record has no verifier (KL-only)."""
+def score(rec: Dict[str, Any], completion: str, in_think: bool = False) -> Optional[float]:
+    """None = this record has no verifier (KL-only). in_think: the prompt ended inside <think> (rollouts)."""
     vt = rec.get("verifier", {}).get("type", "none")
     if vt == "none":
         return None
-    ans = final_answer(completion)
+    ans = final_answer(completion, in_think)
     if ans is None or not ans:
         return 0.0
     return VERIFIERS[vt](rec, ans)

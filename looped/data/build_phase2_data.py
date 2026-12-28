@@ -37,7 +37,41 @@ DEFAULT_MIX = {
 
 
 def prompt_text(rec) -> str:
-    return "\n".join(m.get("content") or "" for m in rec["messages"] if m.get("role") in ("user", "system"))
+    """Everything the model will see: every retained message (any role), tool-call arguments, tool definitions."""
+    parts = []
+    for m in rec["messages"]:
+        parts.append(m.get("content") or "")
+        for tc in m.get("tool_calls") or []:
+            parts.append(json.dumps(tc, ensure_ascii=False))
+    if rec.get("tools"):
+        parts.append(json.dumps(rec["tools"], ensure_ascii=False))
+    return "\n".join(p if isinstance(p, str) else json.dumps(p, ensure_ascii=False) for p in parts)
+
+
+def apportion(total: int, weights: dict, caps: dict) -> dict:
+    """Largest-remainder split of `total` by `weights`, never above caps; the parts sum to min(total, sum(caps))."""
+    out = {k: 0 for k in weights}
+    left = min(total, sum(caps.values()))
+    while left > 0:
+        act = {k: w for k, w in weights.items() if out[k] < caps.get(k, 0) and w > 0}
+        if not act:
+            break
+        ws = sum(act.values())
+        exact = {k: left * w / ws for k, w in act.items()}
+        add = {k: min(int(v), caps[k] - out[k]) for k, v in exact.items()}
+        rest = left - sum(add.values())
+        for k in sorted(act, key=lambda k: exact[k] - int(exact[k]), reverse=True):
+            if rest <= 0:
+                break
+            if out[k] + add[k] < caps[k]:
+                add[k] += 1
+                rest -= 1
+        if sum(add.values()) == 0:
+            break
+        for k in add:
+            out[k] += add[k]
+        left -= sum(add.values())
+    return out
 
 
 def allocate(avail: dict, mix: dict, total: int) -> dict:
@@ -96,7 +130,8 @@ def main(argv=None) -> int:
         pool = []
         lc = s == "ultradata_rl_long_context"
         max_chars = a.lc_max_prompt_chars if lc else a.max_prompt_chars
-        for rec in load_source(s, a.cache, a.max_prompt_chars, seed=a.seed, lc_max_chars=a.lc_max_prompt_chars):
+        for rec in load_source(s, a.cache, a.max_prompt_chars, seed=a.seed, lc_max_chars=a.lc_max_prompt_chars,
+                               offline=a.offline):
             if rec is None:
                 drops[s]["unusable"] += 1
                 continue
@@ -132,23 +167,32 @@ def main(argv=None) -> int:
         pools[s] = pool
         print(f"{s}: {len(pool)} usable  drops={dict(drops[s])}", flush=True)
 
-    # token-length filter only on what could be selected (the tokenizer is slow on long contexts)
+    # token-length filter, lazily: only as many records as the (re-)allocation asks for, since the tokenizer is
+    # slow on long contexts. Unchecked records still count as available, so a source's redistributed share can be
+    # refilled from its remaining pool after another source runs short.
     if tok is not None:
-        for s, pool in pools.items():
-            keep = []
-            need = int(a.total * mix[s] * 1.5) + a.val + 50
-            for rec in pool:
-                if len(keep) >= need:
-                    break
-                ids = tok.apply_chat_template(rec["messages"], tools=rec.get("tools"), tokenize=True,
-                                              add_generation_prompt=True)
-                n = len(ids["input_ids"] if hasattr(ids, "keys") else ids)
-                if n > (a.lc_max_prompt_tokens if s == "ultradata_rl_long_context" else a.max_prompt_tokens):
-                    drops[s]["too_long_tokens"] += 1
-                    continue
-                rec["prompt_tokens"] = n
-                keep.append(rec)
-            pools[s] = keep
+        ok = {s: [] for s in pools}
+        pos = {s: 0 for s in pools}
+        while True:
+            avail = {s: len(ok[s]) + len(pools[s]) - pos[s] for s in pools}
+            want = allocate(avail, {s: mix[s] for s in pools}, a.total + a.val)
+            short = [s for s in pools if len(ok[s]) < want[s] and pos[s] < len(pools[s])]
+            if not short:
+                break
+            for s in short:
+                lim = a.lc_max_prompt_tokens if s == "ultradata_rl_long_context" else a.max_prompt_tokens
+                while len(ok[s]) < want[s] and pos[s] < len(pools[s]):
+                    rec = pools[s][pos[s]]
+                    pos[s] += 1
+                    ids = tok.apply_chat_template(rec["messages"], tools=rec.get("tools"), tokenize=True,
+                                                  add_generation_prompt=True)
+                    n = len(ids["input_ids"] if hasattr(ids, "keys") else ids)
+                    if n > lim:
+                        drops[s]["too_long_tokens"] += 1
+                        continue
+                    rec["prompt_tokens"] = n
+                    ok[s].append(rec)
+        pools = ok
 
     want = allocate({s: len(p) for s, p in pools.items()}, {s: mix[s] for s in pools}, a.total + a.val)
     chosen = []
@@ -157,21 +201,29 @@ def main(argv=None) -> int:
     rng.shuffle(chosen)
     # val: stratified by source, disjoint from train
     val, train = [], []
-    vq = {s: round(a.val * n / max(1, sum(want.values()))) for s, n in want.items()}
+    vq = apportion(min(a.val, len(chosen)), {s: n for s, n in want.items() if n}, {s: n for s, n in want.items() if n})
     for r in chosen:
         if vq.get(r["source"], 0) > 0:
             val.append(r)
             vq[r["source"]] -= 1
         else:
             train.append(r)
-    os.makedirs(a.out, exist_ok=True)
+    # publish a complete generation at once: write into a fresh sibling dir, then swap it in
+    out = os.path.abspath(a.out)
+    tmp = f"{out}.tmp-{os.getpid()}"
+    os.makedirs(tmp)
+    digests = {}
     for name, rows in (("train", train), ("val", val)):
-        with open(os.path.join(a.out, f"{name}.jsonl"), "w") as f:
+        h = hashlib.sha256()
+        with open(os.path.join(tmp, f"{name}.jsonl"), "w") as f:
             for r in rows:
-                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+                line = json.dumps(r, ensure_ascii=False) + "\n"
+                f.write(line)
+                h.update(line.encode())
+        digests[f"{name}.jsonl"] = h.hexdigest()
     man = {
         "built": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "seconds": round(time.time() - t0, 1),
-        "args": vars(a), "mix": mix, "eval_index": eval_report,
+        "args": vars(a), "mix": mix, "eval_index": eval_report, "sha256": digests,
         "counts": {"train": collections.Counter(r["source"] for r in train),
                    "val": collections.Counter(r["source"] for r in val)},
         "verifiers": collections.Counter(r["verifier"]["type"] for r in train),
@@ -180,7 +232,15 @@ def main(argv=None) -> int:
         "contamination_examples": contam_examples,
         "note": "UltraData-RL-2609 terms: do not redistribute unchanged. CC BY-SA rows (abstention) carry share-alike.",
     }
-    json.dump(man, open(os.path.join(a.out, "manifest.json"), "w"), indent=1, default=dict)
+    with open(os.path.join(tmp, "manifest.json"), "w") as f:
+        json.dump(man, f, indent=1, default=dict)
+    old = f"{out}.old-{os.getpid()}"
+    if os.path.exists(out):
+        os.rename(out, old)
+    os.rename(tmp, out)
+    if os.path.exists(old):
+        import shutil
+        shutil.rmtree(old)
     print(json.dumps({"train": len(train), "val": len(val), "by_source": man["counts"]["train"]}, default=dict))
     return 0
 
