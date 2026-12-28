@@ -412,12 +412,14 @@ class LoopV3Model(nn.Module):
 
     # ---------------------------------------------------------------- forward
     def forward(self, input_ids: torch.Tensor, k, kv_mode: str = "per_loop", chunk_size: Optional[int] = None,
-                store: Optional[KVStore] = None, stats: Optional[LoopStats] = None, use_adapter: bool = True):
+                store: Optional[KVStore] = None, stats: Optional[LoopStats] = None, use_adapter: bool = True,
+                return_hidden: bool = False):
         """
         input_ids: [B, T]. k: int or LongTensor[B] (1..k_max). Returns logits [B, T, V].
         kv_mode: "per_loop" | "last_loop". chunk_size: None = one chunk (parallel training path).
         store: pass a KVStore to continue a sequence (decode); it is updated in place.
         use_adapter=False runs the plain stock forward through the same code path (k ignored).
+        return_hidden=True returns the final-norm hidden states [B, T, H] instead of logits (chunked losses).
         """
         assert kv_mode in ("per_loop", "last_loop", "first_loop")
         B, T = input_ids.shape
@@ -428,6 +430,7 @@ class LoopV3Model(nn.Module):
         C = chunk_size or T
         outs = []
         prev, self._lora_on = self._lora_on, use_adapter
+        self._ret_hidden = return_hidden
         try:
             for c0 in range(0, T, C):
                 outs.append(self._forward_chunk(input_ids[:, c0:c0 + C], k, kv_mode, store, stats, use_adapter))
@@ -527,6 +530,8 @@ class LoopV3Model(nn.Module):
     def _head(self, x: torch.Tensor) -> torch.Tensor:
         m = self.base.model
         x = m.norm(x.to(m.norm.weight.device))
+        if getattr(self, "_ret_hidden", False):
+            return x
         return self.base.lm_head(x.to(self.base.lm_head.weight.device))
 
     def _cond_k(self, k: torch.Tensor) -> torch.Tensor:

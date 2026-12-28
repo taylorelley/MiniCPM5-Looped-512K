@@ -347,3 +347,9 @@ Starts after G2 has shown that looping helps; it reuses the reference module, da
 | 2026-12-27 | Phase 1.2 | Not needed as custom code: `transformers` 5.x ships grouped-GEMM experts (`grouped_mm_experts_forward`); select it through the config's experts implementation when running the real model. |
 | 2026-12-27 | Phase 0.3 | Done on CPU; see D2 and `benchmarks/results/phase0_kv_ubatch_audit.json`. Build notes: the pinned fork needs `liburing-dev`; `llama-server` fails to link on CPU (`llama_ui_find_asset` undefined, web-UI assets); `llama-perplexity` and `llama-cli` build fine. |
 | 2026-12-27 | Size estimate | Full-size v3 (r=32, 6 recurrent + 10 output layers) has 8.29M params: ≈15.8 MiB in FP16. |
+- **2026-12-28 — Phase 2 code ready for GPU (not yet run on real models).**
+  - `looped/gguf_student.py`: Q4_K_M student from the GGUF. Dequant bit-exact vs `gguf-py`; mapping checked against BF16 layer-0/12 tensors fetched by range request (≥0.996 cosine, wrong-order controls ≈0); packed experts give identical output to materialised ones.
+  - `LoopV3Model`: base LoRA (D7), two-GPU placement, `return_hidden`; adapter path now bit-exact with HF at init in bf16.
+  - `looped/train_loopv3.py`: on-policy reverse KL to the BF16 teacher under the engine's thinking-budget rule, random k (10% pinned to 1), `--no-loop` control, per-k logging. CPU-tested on tiny models (zero loss when student base = teacher, loss falls on a fixed rollout, control run leaves the loop adapter untouched). 34 tests pass.
+  - Not done yet: CE/verifier term, the D8 data pipeline, GPU memory/speed check.
+
