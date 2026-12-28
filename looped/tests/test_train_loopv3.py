@@ -116,3 +116,23 @@ def test_rewards_and_ce_term(tmp_path):
             g0 = r["grad_norm"]
         else:
             assert r["grad_norm"] != g0            # the NLL term changes the update
+
+
+@torch.no_grad()
+def test_no_loop_control_bypasses_restored_loop_weights(tmp_path):
+    student, teacher, prompts = build_tiny(3, lora_rank=4)
+    g = torch.Generator().manual_seed(1)
+    for p in student.adapter_parameters():
+        p.add_(torch.randn(p.shape, generator=g) * 0.2)     # as if --init-adapter loaded a trained checkpoint
+    ids = torch.tensor([prompts[0]])
+    looped = student(ids, 1)
+    cfg = TrainCfg(steps=1, no_loop=True, out=str(tmp_path / "c"))
+    Trainer(student, teacher, prompts, cfg)
+    ctrl = student(ids, 3)
+    # control = frozen base + base LoRA only: same as running the plain layers with LoRA on
+    student.loop_enabled = True
+    for p in student.loop_parameters():
+        p.zero_()
+    plain_lora = student(ids, 1, use_adapter=True)
+    assert not torch.allclose(ctrl, looped)
+    assert torch.allclose(ctrl, plain_lora, atol=1e-5)

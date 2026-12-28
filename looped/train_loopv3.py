@@ -235,6 +235,7 @@ class Trainer:
         self.gen = torch.Generator(device=student.base.model.embed_tokens.weight.device).manual_seed(cfg.seed)
         loop_p, lora_p = student.loop_parameters(), student.base_lora_parameters()
         if cfg.no_loop:
+            student.loop_enabled = False       # bypass the loop path even if --init-adapter restored loop weights
             for p in loop_p:
                 p.requires_grad_(False)
             groups = [{"params": lora_p, "lr": cfg.lr_lora}]

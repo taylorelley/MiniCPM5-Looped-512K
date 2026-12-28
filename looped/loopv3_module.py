@@ -251,6 +251,7 @@ class LoopV3Model(nn.Module):
         self.base_lora = nn.ModuleDict(bl)
         self.gradient_checkpointing = False
         self._lora_on = True
+        self.loop_enabled = True      # False: base LoRA only, no loop/conditioning (no-loop control run)
         self.place()
 
     # ---------------------------------------------------------------- device placement
@@ -433,7 +434,8 @@ class LoopV3Model(nn.Module):
         self._ret_hidden = return_hidden
         try:
             for c0 in range(0, T, C):
-                outs.append(self._forward_chunk(input_ids[:, c0:c0 + C], k, kv_mode, store, stats, use_adapter))
+                outs.append(self._forward_chunk(input_ids[:, c0:c0 + C], k, kv_mode, store, stats,
+                                                use_adapter and self.loop_enabled))
         finally:
             self._lora_on = prev
         return torch.cat([o.to(outs[0].device) for o in outs], dim=1)
