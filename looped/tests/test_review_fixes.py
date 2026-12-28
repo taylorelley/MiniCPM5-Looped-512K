@@ -178,3 +178,22 @@ def test_trainer_refuses_non_empty_run_dir(tmp_path):
     (d / "step00050.loopbin").write_bytes(b"x")
     with pytest.raises(SystemExit):
         train_main(["--tiny", "--out", str(d), "--steps", "1"])
+
+
+def test_extra_eval_messages_indexed_per_message(tmp_path):
+    f = tmp_path / "extra.jsonl"
+    f.write_text(json.dumps({"messages": [{"role": "user", "content": "What is the capital city of France today?"},
+                                          {"role": "user", "content": "Continue."}]}) + "\n")
+    import decontam
+    cache = tmp_path / "c"
+    cache.mkdir()
+    (cache / "blind_vault.json").write_text(json.dumps({f"{d}:{c}": ["placeholder text"] for d, c, _, _ in decontam.BLIND_VAULT}))
+    idx, _ = build_index(str(cache), [str(f)], offline=True)
+    assert idx.hit("What is the capital city of France today?")
+
+
+def test_blind_vault_rows_without_text_fail(tmp_path, monkeypatch):
+    import decontam
+    monkeypatch.setattr(decontam, "fetch_viewer_rows", lambda *a: [{"unrelated": "x"}])
+    with pytest.raises(RuntimeError):
+        build_index(str(tmp_path))

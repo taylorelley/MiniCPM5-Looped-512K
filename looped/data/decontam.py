@@ -168,6 +168,8 @@ def build_index(cache_dir: str, extra_jsonl: Iterable[str] = (), offline: bool =
                         v = json.dumps(v, ensure_ascii=False)
                     if v:
                         texts.append(v)
+            if not texts:
+                raise RuntimeError(f"Blind Vault {ds}:{cfg}/{split}: no rows have any of the fields {fields}")
             bv[f"{ds}:{cfg}"] = texts
         os.makedirs(cache_dir, exist_ok=True)
         json.dump(bv, open(cache, "w"))
@@ -179,9 +181,11 @@ def build_index(cache_dir: str, extra_jsonl: Iterable[str] = (), offline: bool =
         n = 0
         for line in open(p):
             r = json.loads(line)
-            t = r.get("prompt") or r.get("question") or "\n".join(
-                str(m.get("content") or "") for m in (r.get("messages") or []))      # whole conversation
-            idx.add(f"extra:{os.path.basename(p)}:{n}", t)
+            t = r.get("prompt") or r.get("question")
+            texts = [t] if t else [str(m.get("content") or "") for m in (r.get("messages") or [])]
+            for j, tx in enumerate(texts):                  # each message on its own: a short question must not
+                if tx.strip():                              # be diluted by a follow-up such as "Continue."
+                    idx.add(f"extra:{os.path.basename(p)}:{n}:{j}", tx)
             n += 1
         report[f"extra/{os.path.basename(p)}"] = n
     report["indexed_items"] = len(idx)
