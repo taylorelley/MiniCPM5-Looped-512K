@@ -20,6 +20,9 @@ PyTorch [out, in]; every "up"/output head is zero-initialised so the adapter sta
   layer.{ℓ}.lora_A.weight              [r, H]              gated low-rank correction (recurrent block)
   layer.{ℓ}.lora_B.weight              [H, r]                                                    (zero)
   layer.{ℓ}.router.{weight,bias}       [n_expert, d_cond]  router LOGIT bias (pre-sigmoid)       (zero)
+  base_lora.{ℓ}.t.{t}.A.weight         [r, in]             LoRA on frozen base projection t       (random)
+  base_lora.{ℓ}.t.{t}.B.weight         [out, r]            t ∈ q_gate,k,v,o,mlp_gate,mlp_up,mlp_down (zero)
+                                                           mlp_* = shared expert (MoE layers) or dense MLP
 """
 
 from __future__ import annotations
@@ -53,6 +56,9 @@ class LoopV3Config:
     output_block_lora: bool = False   # gated LoRA also on output-block layers
     router_cond: bool = True          # c-conditioned router *logit* bias (differentiable)
     kv_mode_trained: str = "per_loop" # "per_loop" | "last_loop_chunked"
+    base_lora_rank: int = 0           # LoRA on frozen base weights (attention + shared/dense MLP); 0 = off
+    base_lora_layers: str = "recurrent"   # "recurrent" | "all"  (which layers get base LoRA)
+    loop_enabled: bool = True         # False: no-loop control artifact (base LoRA only; loop tensors unused)
     rms_eps: float = 1e-6
     notes: str = ""
 
@@ -71,7 +77,9 @@ class LoopV3Config:
         assert self.k_max >= 1
         assert self.d_cond % 4 == 0, "d_cond must be divisible by 4 (two sinusoidal embeddings)"
         assert self.hidden_size % self.norm_groups == 0
-        assert self.kv_mode_trained in ("per_loop", "last_loop_chunked")
+        assert self.kv_mode_trained in ("per_loop", "last_loop_chunked", "first_loop")
+        assert self.base_lora_layers in ("recurrent", "all")
+        assert self.base_lora_rank >= 0
 
 
 def save_loopv3(path: str | Path, cfg: LoopV3Config, tensors: Dict[str, np.ndarray]) -> Path:

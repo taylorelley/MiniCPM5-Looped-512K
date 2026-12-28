@@ -166,3 +166,60 @@ def test_stats_collected(ids):
     st = LoopStats()
     m(ids, 4, stats=st)
     assert len(st.beta_mean) == 3 and len(st.step_rel) == 3 and len(st.router_entropy) == 4
+
+
+# ---------------------------------------------------------------- base LoRA (D7)
+def make_lora(seed=0, perturb=False, layers="recurrent"):
+    base = tiny_minicpm5(seed)
+    cfg = LoopV3Config(hidden_size=64, model_layers=8, n_expert=16, loop_start=3, loop_end=6, k_max=4,
+                       d_cond=32, rank_cond=8, rank_lora=8, rank_gate=8, norm_groups=4,
+                       base_lora_rank=4, base_lora_layers=layers)
+    m = LoopV3Model(base, cfg).eval()
+    if perturb:
+        g = torch.Generator().manual_seed(seed + 7)
+        with torch.no_grad():
+            for p in m.adapter_parameters():
+                p.add_(torch.randn(p.shape, generator=g) * 0.2)
+    return m
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("layers", ["recurrent", "all"])
+def test_u8_base_lora_identity_and_stock_path(ids, layers):
+    m = make_lora(layers=layers)
+    ref = m.base(ids).logits
+    for k in (1, 3):
+        assert maxdiff(m(ids, k), ref) < TOL
+    m2 = make_lora(perturb=True, layers=layers)
+    assert maxdiff(m2(ids, 1), m2.base(ids).logits) > 1e-3            # LoRA active in the adapted path
+    assert maxdiff(m2(ids, 1, use_adapter=False), m2.base(ids).logits) < TOL  # teacher path = pure stock
+
+
+def test_u9_base_lora_gradients_and_control_run(ids):
+    m = make_lora(perturb=True).train()
+    m(ids, torch.tensor([1, 2, 4])).float().logsumexp(-1).mean().backward()
+    dead = [n for n, p in m.named_parameters() if n.startswith("base_lora.") and p.grad.abs().sum() == 0]
+    assert not dead, dead
+    # no-loop control: only base LoRA trainable, k = 1
+    m = make_lora().train()
+    for p in m.loop_parameters():
+        p.requires_grad_(False)
+    m(ids, 1).float().logsumexp(-1).mean().backward()
+    assert all(p.grad is None for p in m.loop_parameters())
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in m.base_lora_parameters())
+
+
+@torch.no_grad()
+def test_u10_base_lora_roundtrip(ids, tmp_path):
+    m = make_lora(perturb=True)
+    out = m(ids, 2)
+    m.save_adapter(tmp_path / "b.loopbin")
+    m2 = make_lora()
+    m2.load_adapter(tmp_path / "b.loopbin")
+    assert maxdiff(m2(ids, 2), out) == 0.0
+
+
+def test_split_device_map():
+    from loopv3_module import split_device_map
+    dm = split_device_map(28, 12)
+    assert dm["model.layers.11"] == "cuda:0" and dm["model.layers.12"] == "cuda:1" and dm["lm_head"] == "cuda:1"
