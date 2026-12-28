@@ -218,3 +218,9 @@ def test_prompt_text_keeps_multiline_tool_text_matchable():
          "tools": [{"description": s}]}
     t = prompt_text(r)
     assert "cedar dahlia" in t and "\\n" not in t
+
+
+def test_stderr_cap_fails_even_on_clean_exit():
+    r = rec("code_io", tests=[{"input": "", "output": "x"}])
+    body = "import os, sys\ntry:\n    os.write(2, b'e' * (2 << 20))\nexcept OSError:\n    pass\nprint('x')"
+    assert score(r, CODE(body)) == 0.0

@@ -189,8 +189,8 @@ def v_code_io(rec, ans, timeout: float = 4.0, mem_mb: int = 1024, out_bytes: int
                         rc = -1
                 finally:
                     _kill_group(p)
-                if os.path.getsize(out) >= out_bytes:
-                    rc = -1
+                if os.path.getsize(out) >= out_bytes or os.path.getsize(err) >= out_bytes:
+                    rc = -1                                  # hit the cap on either stream, even if it then exited 0
             if rc != 0:
                 return 0.0
             try:
