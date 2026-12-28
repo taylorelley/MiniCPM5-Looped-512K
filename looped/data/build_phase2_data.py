@@ -38,14 +38,31 @@ DEFAULT_MIX = {
 
 def prompt_text(rec) -> str:
     """Everything the model will see: every retained message (any role), tool-call arguments, tool definitions."""
-    parts = []
+    parts: list = []
+
+    def leaves(x):                       # raw string values, not JSON-escaped ("\\n" would glue words together)
+        if isinstance(x, str):
+            try:                         # tool-call arguments are often a JSON string themselves
+                y = json.loads(x)
+                if isinstance(y, (dict, list)):
+                    return leaves(y)
+            except ValueError:
+                pass
+            parts.append(x)
+        elif isinstance(x, dict):
+            for v in x.values():
+                leaves(v)
+        elif isinstance(x, list):
+            for v in x:
+                leaves(v)
+        elif x is not None:
+            parts.append(str(x))
+
     for m in rec["messages"]:
-        parts.append(m.get("content") or "")
-        for tc in m.get("tool_calls") or []:
-            parts.append(json.dumps(tc, ensure_ascii=False))
-    if rec.get("tools"):
-        parts.append(json.dumps(rec["tools"], ensure_ascii=False))
-    return "\n".join(p if isinstance(p, str) else json.dumps(p, ensure_ascii=False) for p in parts)
+        leaves(m.get("content"))
+        leaves(m.get("tool_calls"))
+    leaves(rec.get("tools"))
+    return "\n".join(parts)
 
 
 def apportion(total: int, weights: dict, caps: dict) -> dict:

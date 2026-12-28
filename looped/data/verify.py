@@ -23,6 +23,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Any, Dict, Optional
 
 _BENCH = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "benchmarks")
@@ -109,7 +110,8 @@ def v_short(rec, ans):
     if len(g) > 3 * len(e) + 40:
         return 0.0
     if re.fullmatch(r"-?\d+(?:\.\d+)?", e):        # numeric gold: an exact number in the answer, not "150" for "50"
-        return float(any(_math_eq(n, e) for n in re.findall(r"(?<![\w.])-?\d+(?:\.\d+)?(?![\w.]|\.\d)", g)))
+        from decimal import Decimal
+        return float(any(Decimal(n) == Decimal(e) for n in re.findall(r"(?<![\w.])-?\d+(?:\.\d+)?(?![\w.]|\.\d)", g)))
     return float(re.search(r"(?<!\w)" + re.escape(e) + r"(?!\w)", g) is not None)
 
 
@@ -174,12 +176,21 @@ def v_code_io(rec, ans, timeout: float = 4.0, mem_mb: int = 1024, out_bytes: int
                 # own session/process group: everything the program spawns is killed with it
                 p = subprocess.Popen([sys.executable, "-I", path], stdin=fi, stdout=fo, stderr=fe, cwd=d,
                                      preexec_fn=limits, start_new_session=True, env={"PATH": "/usr/bin:/bin"})
+                rc, t_end = None, time.monotonic() + timeout
                 try:
-                    rc = p.wait(timeout=timeout)
-                except subprocess.TimeoutExpired:
-                    rc = None
+                    while time.monotonic() < t_end:          # parent-side watch: timeout and output cap
+                        rc = p.poll()
+                        if rc is not None:
+                            break
+                        if os.path.getsize(out) >= out_bytes or os.path.getsize(err) >= out_bytes:
+                            break                            # child may catch EFBIG and keep going: stop it here
+                        time.sleep(0.02)
+                    if rc is None:
+                        rc = -1
                 finally:
                     _kill_group(p)
+                if os.path.getsize(out) >= out_bytes:
+                    rc = -1
             if rc != 0:
                 return 0.0
             try:

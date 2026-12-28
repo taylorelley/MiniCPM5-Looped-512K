@@ -197,3 +197,24 @@ def test_blind_vault_rows_without_text_fail(tmp_path, monkeypatch):
     monkeypatch.setattr(decontam, "fetch_viewer_rows", lambda *a: [{"unrelated": "x"}])
     with pytest.raises(RuntimeError):
         build_index(str(tmp_path))
+
+
+def test_numeric_containment_is_exact():
+    assert score(rec("short_answer", "50"), T("50.0000005")) == 0.0
+    assert score(rec("short_answer", "50"), T("about 50")) == 1.0
+
+
+def test_output_cap_stops_child_that_ignores_efbig():
+    r = rec("code_io", tests=[{"input": "", "output": "x"}])
+    body = ("import os\nwhile True:\n    try:\n        os.write(1, b'y' * 65536)\n    except OSError:\n        pass")
+    t0 = time.time()
+    assert score(r, CODE(body)) == 0.0
+    assert time.time() - t0 < 2.0
+
+
+def test_prompt_text_keeps_multiline_tool_text_matchable():
+    s = "amber birch\ncedar dahlia\nelm fir\nginkgo hazel"
+    r = {"messages": [{"role": "assistant", "tool_calls": [{"function": {"arguments": json.dumps({"q": s})}}]}],
+         "tools": [{"description": s}]}
+    t = prompt_text(r)
+    assert "cedar dahlia" in t and "\\n" not in t
