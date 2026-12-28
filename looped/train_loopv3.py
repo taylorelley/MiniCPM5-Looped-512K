@@ -159,7 +159,8 @@ def generate(model: LoopV3Model, prompt_ids: List[int], k: torch.Tensor, max_new
 # loss
 # --------------------------------------------------------------------------------------------------
 def reverse_kl_chunked(h_s: torch.Tensor, head_s: Callable, h_t: torch.Tensor, head_t: Callable,
-                       bias_rows: Sequence[Dict[int, float]], chunk: int = 256, clamp: float = 10.0) -> torch.Tensor:
+                       bias_rows: Sequence[Dict[int, float]], chunk: int = 256, clamp: float = 10.0,
+                       targets: Optional[torch.Tensor] = None, nll_out: Optional[list] = None) -> torch.Tensor:
     """Sum over positions of KL(p_s || p_t), full vocabulary, never materialising [T, V] at once.
     h_s: student final-norm hidden [N, H] (requires grad); h_t: teacher's, detached, same device."""
     total = h_s.new_zeros((), dtype=torch.float32)
@@ -169,6 +170,8 @@ def reverse_kl_chunked(h_s: torch.Tensor, head_s: Callable, h_t: torch.Tensor, h
         with torch.no_grad():
             lt = F.log_softmax(_apply_bias(head_t(h_t[c:c + chunk]).float(), rows), -1)
         total = total + (ls.exp() * (ls - lt).clamp(-clamp, clamp)).sum()
+        if targets is not None:                 # student NLL of its own (verified-correct) tokens, same chunk
+            nll_out.append(-ls.gather(1, targets[c:c + chunk, None].to(ls.device)).sum())
     return total
 
 
@@ -206,6 +209,7 @@ class TrainCfg:
     eos_id: int = IM_END
     out: str = "runs/p2"
     log_stats: bool = True
+    ce_weight: float = 0.0               # NLL on the student's own rollouts that the verifier scores 1.0
 
 
 def sample_k(cfg: TrainCfg, rng: random.Random) -> int:
@@ -222,8 +226,11 @@ def rep_rate(toks: List[int], n: int = 4) -> float:
 
 
 class Trainer:
-    def __init__(self, student: LoopV3Model, teacher, prompts: List[List[int]], cfg: TrainCfg):
-        self.s, self.t, self.prompts, self.cfg = student, teacher, prompts, cfg
+    def __init__(self, student: LoopV3Model, teacher, prompts: List, cfg: TrainCfg,
+                 decode: Optional[Callable[[List[int]], str]] = None):
+        """prompts: token-id lists, or (ids, record) pairs whose record has a verifier (looped/data/verify.py)."""
+        self.s, self.t, self.cfg, self.decode = student, teacher, cfg, decode
+        self.prompts = [p if isinstance(p, tuple) else (p, None) for p in prompts]
         self.rng = random.Random(cfg.seed)
         self.gen = torch.Generator(device=student.base.model.embed_tokens.weight.device).manual_seed(cfg.seed)
         loop_p, lora_p = student.loop_parameters(), student.base_lora_parameters()
@@ -254,12 +261,17 @@ class Trainer:
         rollouts = []
         s.eval()
         for _ in range(c.prompts_per_step):
-            p = self.prompts[self.rng.randrange(len(self.prompts))]
+            p, rec = self.prompts[self.rng.randrange(len(self.prompts))]
             ks = torch.tensor([sample_k(c, self.rng) for _ in range(c.group)])
             rule = BudgetRule(budget=self.rng.choice(list(c.budgets)), ramp=c.ramp, im_end=c.eos_id)
             comps = generate(s, p, ks, c.max_new, rule, c.temperature, c.top_p, eos=(c.eos_id,), kv_mode=c.kv_mode,
                              gen=self.gen)
-            rollouts += [(p, comp, int(k), rule) for comp, k in zip(comps, ks)]
+            for comp, k in zip(comps, ks):
+                rw = None
+                if rec is not None and self.decode is not None:
+                    from data.verify import score
+                    rw = score(rec, self.decode(comp))
+                rollouts.append((p, comp, int(k), rule, rw))
         t_gen = time.time() - t0
         s.train()
         self._lr()
@@ -267,7 +279,10 @@ class Trainer:
         n_tok = sum(len(r[1]) for r in rollouts)
         per_k: Dict[int, List[float]] = {}
         stats = LoopStats() if c.log_stats else None
-        for p, comp, k, rule in rollouts:
+        rew_k: Dict[int, List[float]] = {}
+        for p, comp, k, rule, rw in rollouts:
+            if rw is not None:
+                rew_k.setdefault(k, []).append(rw)
             if not comp:
                 continue
             ids = torch.tensor([p + comp], device=sdev)
@@ -277,8 +292,12 @@ class Trainer:
             hs_c = hs[0, L - 1:-1]
             ht_c = ht[0, L - 1:-1].to(hs_c.device)
             rows = budget_bias_rows(p + comp, L, rule)
-            kl = reverse_kl_chunked(hs_c, s.base.lm_head, ht_c, self.t.lm_head, rows, c.kl_chunk)
-            (kl / max(1, n_tok)).backward()
+            ce = c.ce_weight > 0 and rw is not None and rw >= 1.0
+            nll: list = []
+            tgt = torch.tensor(comp, device=hs_c.device) if ce else None
+            kl = reverse_kl_chunked(hs_c, s.base.lm_head, ht_c, self.t.lm_head, rows, c.kl_chunk, targets=tgt, nll_out=nll)
+            loss = kl + (c.ce_weight * sum(nll) if ce else 0.0)
+            (loss / max(1, n_tok)).backward()
             per_k.setdefault(k, []).append(float(kl.detach()) / len(comp))
         gn = torch.nn.utils.clip_grad_norm_([p for g in self.opt.param_groups for p in g["params"]], c.grad_clip)
         self.opt.step()
@@ -287,6 +306,8 @@ class Trainer:
                "kl_by_k": {str(k): sum(v) / len(v) for k, v in sorted(per_k.items())},
                "grad_norm": float(gn), "tokens": n_tok, "gen_s": round(t_gen, 2), "step_s": round(time.time() - t0, 2),
                "rep4": sum(rep_rate(r[1]) for r in rollouts) / len(rollouts),
+               "reward_by_k": {str(k): sum(v) / len(v) for k, v in sorted(rew_k.items())},
+               "reward": (sum(sum(v) for v in rew_k.values()) / sum(len(v) for v in rew_k.values())) if rew_k else None,
                "closed_think": sum(THINK_CLOSE in r[1] for r in rollouts) / len(rollouts),
                "lr": self.opt.param_groups[0]["lr"]}
         if stats is not None and stats.beta_mean:
@@ -314,16 +335,17 @@ class Trainer:
 # --------------------------------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------------------------------
-def load_prompts(path: str, tok, max_prompt: int) -> List[List[int]]:
+def load_prompts(path: str, tok, max_prompt: int) -> List:
+    """JSONL from looped/data/build_phase2_data.py (or {"prompt": ...}) -> [(ids, record)]."""
     out = []
     with open(path) as f:
         for line in f:
             r = json.loads(line)
             msgs = r.get("messages") or [{"role": "user", "content": r["prompt"]}]
-            s = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+            s = tok.apply_chat_template(msgs, tools=r.get("tools"), tokenize=False, add_generation_prompt=True)
             ids = tok.encode(s, add_special_tokens=False)
             if len(ids) <= max_prompt:
-                out.append(ids)
+                out.append((ids, r if "verifier" in r else None))
     return out
 
 
@@ -371,10 +393,11 @@ def main(argv=None) -> int:
     ap.add_argument("--grad-ckpt", action="store_true")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--save-every", type=int, default=50)
+    ap.add_argument("--ce-weight", type=float, default=0.0, help="NLL weight on verified-correct own rollouts")
     a = ap.parse_args(argv)
     cfg = TrainCfg(steps=a.steps, prompts_per_step=a.prompts_per_step, group=a.group, k_max=a.k_max, no_loop=a.no_loop,
                    lr=a.lr, lr_lora=a.lr_lora, max_new=a.max_new, budgets=[int(x) for x in a.budgets.split(",")],
-                   kv_mode=a.kv_mode, seed=a.seed, out=a.out, save_every=a.save_every)
+                   kv_mode=a.kv_mode, seed=a.seed, out=a.out, save_every=a.save_every, ce_weight=a.ce_weight)
     torch.manual_seed(a.seed)
     if a.tiny:
         student, teacher, prompts = build_tiny(a.seed, lora_rank=4)
@@ -402,7 +425,8 @@ def main(argv=None) -> int:
     os.makedirs(cfg.out, exist_ok=True)
     with open(os.path.join(cfg.out, "run_config.json"), "w") as f:
         json.dump({**vars(a), "loopv3": student.cfg.__dict__}, f, indent=1, default=str)
-    Trainer(student, teacher, prompts, cfg).run()
+    decode = None if a.tiny else (lambda ids: tok.decode(ids, skip_special_tokens=False))
+    Trainer(student, teacher, prompts, cfg, decode=decode).run()
     return 0
 
 

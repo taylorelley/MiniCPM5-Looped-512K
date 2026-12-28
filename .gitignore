@@ -99,3 +99,7 @@ desktop.ini
 .idea/
 *.swp
 *.swo
+
+# Phase 2+ training prompts (UltraData-RL terms: do not redistribute)
+/data/
+/runs/

@@ -98,3 +98,21 @@ def test_trainer_steps_and_control_run(tmp_path):
         if no_loop:
             assert set(recs[0]["kl_by_k"]) == {"1"}
         assert os.path.exists(tmp_path / f"r{int(no_loop)}" / "step00002.loopbin")
+
+
+def test_rewards_and_ce_term(tmp_path):
+    student, teacher, prompts = build_tiny(2, lora_rank=4)
+    rec_ok = {"messages": [{"role": "user", "content": "q"}], "answer": "1", "verifier": {"type": "math"}}
+    pairs = [(p, rec_ok) for p in prompts]
+    decode = lambda ids: "<think>\nx\n</think>\n\\boxed{1}"           # every rollout verified correct
+    for ce in (0.0, 0.5):
+        torch.manual_seed(0)
+        s2 = copy.deepcopy(student)
+        cfg = TrainCfg(steps=1, prompts_per_step=2, group=2, max_new=10, budgets=[6], ramp=3, eos_id=2, ce_weight=ce,
+                       out=str(tmp_path / f"ce{ce}"), save_every=100, lr=1e-2, lr_lora=1e-2, seed=5)
+        r = Trainer(s2, teacher, pairs, cfg, decode=decode).step()
+        assert r["reward"] == 1.0 and r["reward_by_k"]
+        if ce == 0.0:
+            g0 = r["grad_norm"]
+        else:
+            assert r["grad_norm"] != g0            # the NLL term changes the update

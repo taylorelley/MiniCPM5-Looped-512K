@@ -95,6 +95,24 @@ A teacher is used for a domain only if it passes the **teacher-strength check** 
 
 Every source passes the decontamination rules in `docs/HF_RL_DATASETS_SPEC.md` §5, extended to the Blind Vault.
 
+**Built (2026-12-28), `looped/data/build_phase2_data.py`:** 20,000 train / 500 val prompts in about 5 minutes on CPU.
+
+| Source | Train | Verifier |
+|---|---|---|
+| UltraData-RL math | 7,563 | `\boxed{}` vs answer |
+| ReasoningGym (≤ 60 per task type) | 4,323 | the task's own scorer |
+| UltraData-RL knowledge | 2,161 | multiple choice or short answer |
+| Nemotron abstention | 2,162 | 1 / 0.3 (abstained) / 0 |
+| UltraData-SFT-Agent (tool-use prefixes) | 2,161 | none (KL only) |
+| UltraData-RL long-context (≤ 8K tokens) | 1,345 | short answer |
+| UltraData-RL code (stdin/stdout) | 285 | runs the program on up to 12 tests |
+
+- **Decontamination:** 17,517 eval items: the 42 gatekeeper tasks, all 12 Blind Vault benchmarks (fetched from the HF viewer) and the spec's blocklists. A prompt is dropped if it contains ≥ 25% of an eval item's informative 8-grams (at least two real words each, so runs of numbers can't match). Drops and examples are listed in `manifest.json`.
+- **Gold self-check:** a record is kept only if its own answer scores 1.0 under its verifier, which removes malformed answers and unsupported scorers (e.g. ReasoningGym `rearc`). All 17,554 verifiable train records pass.
+- **Licenses:** 2,216 abstention rows are CC BY-SA 4.0 (share-alike), the rest Apache-2.0 or CC-BY-4.0. UltraData-RL may not be redistributed unchanged, so `data/` is git-ignored.
+- **Code is short of its 5% share** (UltraData code rows are megabytes of tests; 3 GB of reading gives 309 problems). Add the repo's existing function-level code mix (`docs/HF_RL_DATASETS_SPEC.md`) if code matters for a run.
+- Long-context prompts need `--max-prompt 8192` in the trainer (default 1024 skips them).
+
 ### D9: Training hardware and efficiency (2× RTX 5090, 64 GB, PCIe)
 - **Placement:** two separate frozen bases.
   - **Teacher:** stock BF16 (≈28 GiB), forward-only. Layers 0–23 on GPU0 (≈24 GiB), 24–27 plus the head on GPU1 (≈4 GiB), via `split_device_map`.
@@ -352,4 +370,4 @@ Starts after G2 has shown that looping helps; it reuses the reference module, da
   - `LoopV3Model`: base LoRA (D7), two-GPU placement, `return_hidden`; adapter path now bit-exact with HF at init in bf16.
   - `looped/train_loopv3.py`: on-policy reverse KL to the BF16 teacher under the engine's thinking-budget rule, random k (10% pinned to 1), `--no-loop` control, per-k logging. CPU-tested on tiny models (zero loss when student base = teacher, loss falls on a fixed rollout, control run leaves the loop adapter untouched). 34 tests pass.
   - Not done yet: CE/verifier term, the D8 data pipeline, GPU memory/speed check.
-
+- **2026-12-28 — D8 data pipeline built** (`looped/data/`: sources, decontamination, verifiers, builder). Trainer logs verifier reward per k and has an optional `--ce-weight` term on verified-correct own rollouts. 48 tests pass.
